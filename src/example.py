@@ -249,12 +249,15 @@ def parse_args() -> argparse.Namespace:
         "--model",
         default=os.getenv("OPENAI_MODEL", DEFAULT_MODEL),
     )
+    parser.add_argument("--limit", type=int)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     dataset = load_jsonl(HERB_DIR / f"{args.split}.jsonl")
+    if args.limit is not None:
+        dataset = dataset[: args.limit]
     graph = build_graph(
         model=args.model,
     )
