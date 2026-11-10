@@ -1,0 +1,21 @@
+# 대회 데이터 (재배포 조건 불명확, 용량 큼)
+data/
+
+# 비밀 정보
+.env
+*.key
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# macOS / Windows
+.DS_Store
+__MACOSX/
+Thumbs.db
+
+# 에디터 / 노트북
+.vscode/
+.ipynb_checkpoints/
