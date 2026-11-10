@@ -9,12 +9,12 @@ from pathlib import Path
 from typing import Protocol
 
 from dotenv import load_dotenv
-from langchain_openai import AzureChatOpenAI
+from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-DEFAULT_JUDGE_MODEL = "GPT-5.6-luna"
+DEFAULT_JUDGE_MODEL = "gpt-5.6-luna"
 
 
 class ContentJudgement(BaseModel):
@@ -65,17 +65,13 @@ Return a score between 0.0 and 1.0 and a brief reason grounded only in the compa
 class ContentJudge:
     def __init__(self, model: str = DEFAULT_JUDGE_MODEL) -> None:
         load_dotenv(ROOT_DIR / ".env")
-        endpoint = os.getenv("AZURE_BASE_URL")
-        api_key = os.getenv("AZURE_OPENAI_API_KEY")
-        if not endpoint or not api_key:
-            raise RuntimeError("AZURE_BASE_URL and AZURE_OPENAI_API_KEY must be set")
+        api_key = os.getenv("OPENAI_API_KEY")
+        if not api_key:
+            raise RuntimeError("OPENAI_API_KEY must be set")
 
-        client = AzureChatOpenAI(
+        client = ChatOpenAI(
             model=model,
-            azure_deployment=model,
-            azure_endpoint=endpoint,
             api_key=api_key,
-            api_version="2024-12-01-preview",
             temperature=0,
             seed=42,
             frequency_penalty=0,

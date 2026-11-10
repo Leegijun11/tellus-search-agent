@@ -9,11 +9,11 @@ Tellus "AI Research Engineer - Agents & Workflows" take-home (HERB-based enterpr
 - Deadline: 2026-11-17 16:00 (started 2026-11-10 16:00, no extension). After the deadline, invite GitHub user `ssunbell` as Collaborator on this private repo.
 - `README.md` is a required deliverable: a report written as hypothesis -> experiment -> result -> analysis showing how performance was improved. It is currently just a title; keep experiment notes as work proceeds.
 - The user designs the experiments themselves and wants to understand the flow. Do not start implementing or changing `src/` until they say to begin. Answer in Korean.
-- `src/` is the organizer's provided baseline, still unmodified. It is intentionally shallow (single BM25 retrieval, top-10, no multi-step reasoning).
+- `src/` is the organizer's provided baseline; the only change so far is swapping the Azure client for `ChatOpenAI`. It is intentionally shallow (single BM25 retrieval, top-10, no multi-step reasoning).
 
 ## Commands
 
-No dependency manifest, tests, or linter exist. Imports imply: `python-dotenv`, `langchain-openai`, `langgraph`, `pydantic`. Run scripts from the repo root; they import siblings by bare name and compute `ROOT_DIR` as the parent of `src/`.
+No tests or linter exist. Setup: `python -m venv .venv`, then `.venv/Scripts/python -m pip install -r requirements.txt` (Windows; `.venv/` is git-ignored). Run scripts from the repo root; they import siblings by bare name and compute `ROOT_DIR` as the parent of `src/`.
 
 ```
 python src/data_preprocess.py [Product ...]          # targets/*.json -> data/herb/preprocessed/<Product>.jsonl (must run before retrieval)
@@ -21,7 +21,7 @@ python src/example.py --split development            # baseline agent -> data/he
 python src/evaluate.py --split development [--limit N] [--predictions PATH]   # report -> results/<split>_evaluation.json
 ```
 
-`.env` (git-ignored) must define `AZURE_BASE_URL` and `AZURE_OPENAI_API_KEY`; the default model is the Azure deployment `GPT-5.6-luna`. No Azure key has been provided; the user plans to use a personal key, which requires replacing the client construction in `example.py` (`create_structured_client`) and `llm_as_a_judge.py` (`ContentJudge`). `evaluate.py` raises if any ground-truth row is content-type and no judge is given, so validation cannot be fully scored locally without a working judge. A judge only needs `model` and `judge(question, reference, candidate)` (`ContentJudgeProtocol`).
+`.env` (git-ignored) must define `OPENAI_API_KEY` (a personal key; the organizers provided no Azure key). The baseline's Azure client was replaced with `ChatOpenAI` in `example.py` (`create_structured_client`) and `llm_as_a_judge.py` (`ContentJudge`); the default model is `gpt-5.6-luna`, overridable via `OPENAI_MODEL` (agent) and `OPENAI_JUDGE_MODEL` (judge). The sampling params (`temperature=0`, `seed=42`, penalties) were kept from the baseline and have not been tested against the real API, so a model that rejects them will need those removed. `evaluate.py` raises if any ground-truth row is content-type and no judge is given, so validation cannot be fully scored locally without a working judge. A judge only needs `model` and `judge(question, reference, candidate)` (`ContentJudgeProtocol`).
 
 ## Data layout
 

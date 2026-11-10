@@ -1,0 +1,5 @@
+# Python 3.12 에서 확인함
+langchain-openai==1.7.4
+langgraph==1.2.20
+python-dotenv==1.2.4
+pydantic==2.14.3

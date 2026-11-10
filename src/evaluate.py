@@ -191,7 +191,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--predictions", type=Path)
     parser.add_argument(
         "--judge-model",
-        default=os.getenv("AZURE_OPENAI_JUDGE_DEPLOYMENT", DEFAULT_JUDGE_MODEL),
+        default=os.getenv("OPENAI_JUDGE_MODEL", DEFAULT_JUDGE_MODEL),
     )
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--limit", type=int)

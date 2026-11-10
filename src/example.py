@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from dotenv import load_dotenv
-from langchain_openai import AzureChatOpenAI
+from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,7 +16,7 @@ from retrieve import Retriever, create_retriever
 ROOT_DIR = Path(__file__).resolve().parents[1]
 HERB_DIR = ROOT_DIR / "data" / "herb"
 DATA_DIR = HERB_DIR / "preprocessed"
-DEFAULT_MODEL = "GPT-5.6-luna"
+DEFAULT_MODEL = "gpt-5.6-luna"
 OUTPUT_PATHS = {
     "development": HERB_DIR / "results" / "development.jsonl",
     "public": HERB_DIR / "results" / "public.jsonl",
@@ -103,17 +103,13 @@ def clean_values(values: Iterable[str], answer_type: str) -> list[str]:
 
 def create_structured_client(model: str) -> Any:
     load_dotenv(ROOT_DIR / ".env")
-    endpoint = os.getenv("AZURE_BASE_URL")
-    api_key = os.getenv("AZURE_OPENAI_API_KEY")
-    if not endpoint or not api_key:
-        raise RuntimeError("AZURE_BASE_URL and AZURE_OPENAI_API_KEY must be set")
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY must be set")
 
-    client = AzureChatOpenAI(
+    client = ChatOpenAI(
         model=model,
-        azure_deployment=model,
-        azure_endpoint=endpoint,
         api_key=api_key,
-        api_version="2024-12-01-preview",
         temperature=0,
         seed=42,
         frequency_penalty=0,
@@ -251,7 +247,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default=os.getenv("AZURE_OPENAI_DEPLOYMENT", DEFAULT_MODEL),
+        default=os.getenv("OPENAI_MODEL", DEFAULT_MODEL),
     )
     return parser.parse_args()
 
