@@ -264,6 +264,141 @@ def create_author_lookup(
     return author_of
 
 
+def create_document_lookup(
+    data_dir: Path = PREPROCESSED_DIR,
+) -> Callable[[str], list[dict[str, str]]]:
+    """Return a product's documents as {id, type, date, author} dicts."""
+    cache: dict[str, list[dict[str, str]]] = {}
+
+    def documents_of(product: str) -> list[dict[str, str]]:
+        if product not in cache:
+            documents = []
+            for artifact in load_preprocessed_artifacts(product, data_dir=data_dir):
+                if artifact["source"] != "documents":
+                    continue
+                fields = dict(
+                    re.findall(r"^(Type|Date|Author): (.*)$", artifact["text"], flags=re.MULTILINE)
+                )
+                documents.append(
+                    {
+                        "id": artifact["evidence_id"],
+                        "type": fields.get("Type", "").strip(),
+                        "date": fields.get("Date", "").strip(),
+                        "author": fields.get("Author", "").strip(),
+                    }
+                )
+            cache[product] = documents
+        return cache[product]
+
+    return documents_of
+
+
+GROUP_SEARCH_K = 30
+GROUP_CHANNELS = 5
+GROUP_MAX_CANDIDATES = 110
+
+
+def group_digest(members: list[Artifact]) -> str:
+    """A short text for one group: the channel-day of Slack messages, or the start of a record."""
+    first = members[0]["text"]
+    if members[0]["source"] != "slack":
+        return f"{members[0]['source']} :: " + first.replace("\n", " ")[:500]
+    channel = re.search(r"Channel: (.*)", first)
+    day = re.search(r"Timestamp: (\S+)", first)
+    messages = []
+    for member in members:
+        author = re.search(r"Author: (\S+)", member["text"])
+        body = member["text"].split("Message:", 1)[-1].strip().replace("\n", " ")
+        messages.append(f"{author.group(1) if author else ''}: {body[:140]}")
+    head = f"Slack #{channel.group(1) if channel else ''} {day.group(1)[:10] if day else ''}"
+    return f"{head} :: " + " || ".join(messages)[:700]
+
+
+def create_group_candidates(
+    data_dir: Path = PREPROCESSED_DIR,
+) -> Callable[[str, str], list[tuple[str, str, list[str]]]]:
+    """Candidate groups for a question: every channel-day of the channels that hold the best
+    BM25 hits, plus the best hits that are not Slack. Returns (group, digest, record IDs)."""
+    cache: dict[str, tuple[BM25Index, BM25Index, dict[str, list[Artifact]], dict[str, set[str]], dict[str, str | None], dict[str, str]]] = {}
+
+    def candidates_of(product: str, question: str) -> list[tuple[str, str, list[str]]]:
+        if product not in cache:
+            artifacts = load_preprocessed_artifacts(product, data_dir=data_dir)
+            group_of: dict[str, str] = {}
+            channel_of: dict[str, str | None] = {}
+            groups: dict[str, list[Artifact]] = {}
+            channel_groups: dict[str, set[str]] = {}
+            for artifact in artifacts:
+                group = artifact.get("group", artifact["key"])
+                channel = re.search(r"^Channel ID: (\S+)", artifact["text"], flags=re.MULTILINE)
+                group_of[artifact["evidence_id"]] = group
+                channel_of[artifact["evidence_id"]] = channel.group(1) if channel else None
+                groups.setdefault(group, []).append(artifact)
+                if channel:
+                    channel_groups.setdefault(channel.group(1), set()).add(group)
+            group_index = build_bm25_index(
+                [
+                    {
+                        "key": group,
+                        "evidence_id": group,
+                        "source": members[0]["source"],
+                        "text": "\n".join(member["text"] for member in members),
+                    }
+                    for group, members in groups.items()
+                ]
+            )
+            cache[product] = (
+                build_bm25_index(artifacts),
+                group_index,
+                groups,
+                channel_groups,
+                channel_of,
+                group_of,
+            )
+        index, group_index, groups, channel_groups, channel_of, group_of = cache[product]
+
+        channel_scores: Counter[str] = Counter()
+        chosen: set[str] = set()
+        hits = search_bm25(index, question, GROUP_SEARCH_K)
+        for score, artifact in hits:
+            channel = channel_of[artifact["evidence_id"]]
+            if channel:
+                channel_scores[channel] += score
+            else:
+                chosen.add(group_of[artifact["evidence_id"]])
+        for channel, _ in channel_scores.most_common(GROUP_CHANNELS):
+            chosen |= channel_groups[channel]
+
+        group_scores = {
+            artifact["key"]: score
+            for score, artifact in search_bm25(group_index, question, top_k=len(groups))
+        }
+        ranked = sorted(chosen, key=lambda group: (-group_scores.get(group, 0.0), group))
+        return [
+            (group, group_digest(groups[group]), [m["evidence_id"] for m in groups[group]])
+            for group in ranked[:GROUP_MAX_CANDIDATES]
+        ]
+
+    return candidates_of
+
+
+def create_record_text(
+    data_dir: Path = PREPROCESSED_DIR,
+) -> Callable[[str, str], str]:
+    """Return the full text of a record by its evidence ID."""
+    cache: dict[str, dict[str, str]] = {}
+
+    def text_of(product: str, evidence_id: str) -> str:
+        if product not in cache:
+            cache[product] = {
+                a["evidence_id"]: a["text"]
+                for a in load_preprocessed_artifacts(product, data_dir=data_dir)
+            }
+        return cache[product].get(evidence_id, "")
+
+    return text_of
+
+
 def create_expander(
     data_dir: Path = PREPROCESSED_DIR,
 ) -> Expander:

@@ -18,6 +18,9 @@ from retrieve import (
     TypedRetriever,
     create_expander,
     create_author_lookup,
+    create_document_lookup,
+    create_group_candidates,
+    create_record_text,
     create_retriever,
     create_typed_retriever,
 )
@@ -144,13 +147,13 @@ class PersonCondition(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     condition: str = Field(description="One condition that the question imposes.")
-    kind: Literal["scope", "description", "time", "count", "status"] = Field(
+    kind: Literal["scope", "description", "time", "count", "status", "topic"] = Field(
         description=(
             "scope: where the people come from (product, document type, named party). "
             "description: how the requested people are described, such as a role. "
             "time: a time frame or release. count: a superlative or number (most, maximum). "
             "status: a state, property or reason of issues, bugs or PRs (reopened, fixed, "
-            "needing no fix)."
+            "needing no fix). topic: what the issues or work are about."
         )
     )
     supported: bool = Field(description="True only if the records confirm this condition.")
@@ -170,6 +173,19 @@ class PersonPick(BaseModel):
     )
 
 
+class GroupScore(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    number: int = Field(description="Candidate number, exactly as given.")
+    score: int = Field(description="Relevance from 0 (unrelated) to 10 (directly on point).")
+
+
+class GroupScores(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scores: list[GroupScore] = Field(description="One score for every candidate.")
+
+
 @dataclass(frozen=True)
 class ExperimentOptions:
     clear_evidence_on_refusal: bool = False
@@ -187,8 +203,21 @@ class ExperimentOptions:
     group_docs: bool = False
     person_select: bool = False
     person_max: int = 6
+    person_expand_docs: bool = False
+    person_topic_kind: bool = False
     refuse_company: bool = False
+    group_select: bool = False
+    group_threshold: int = 6
+    company_evidence: bool = False
+    group_context: bool = False
 
+
+GROUP_SCORE_PROMPT = """You are given a question about a company's product and candidate conversation
+groups (a Slack channel-day, a meeting transcript, a document, a PR or a URL record). Score every
+candidate from 0 to 10 for how likely it is to be part of the evidence needed to answer the
+question: 10 = directly discusses what the question asks, 5 = related background on the same topic,
+0 = unrelated. The wording may differ from the question, so judge by meaning. Return one score for
+every candidate number."""
 
 SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
 If the evidence does not support an answer, set answerable=false, values=["unanswerable"],
@@ -263,6 +292,15 @@ Also list every condition the question imposes and label its kind:
   needing no fix)
 Mark a condition supported only when the records confirm it.
 """
+
+PERSON_SELECT_PROMPT_TOPIC = PERSON_SELECT_PROMPT.replace(
+    "- status: a state, property, or reason of issues, bugs, or PRs (for example reopened, fixed,\n"
+    "  needing no fix)\n",
+    "- status: a lifecycle state of issues, bugs, or PRs (for example reopened, unresolved,\n"
+    "  resolved, dismissed, approved) or a reason such as needing no fix\n"
+    "- topic: what the issues or work are about (their nature or subject area); it cannot be\n"
+    "  verified from authorship, so mark it supported\n",
+)
 
 CHECKED_SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
 
@@ -464,20 +502,37 @@ def pr_scored_answer(
     }
 
 
+def previous_release_documents(selected: list[str], documents: list[dict[str, str]]) -> list[str]:
+    """Previous release = every document of a type except its newest one.
+
+    Applied only to types with three or more documents; other selected records are kept."""
+    by_id = {document["id"]: document for document in documents}
+    result = [evidence_id for evidence_id in selected if evidence_id not in by_id]
+    for document_type in {by_id[e]["type"] for e in selected if e in by_id}:
+        same = sorted((d for d in documents if d["type"] == document_type), key=lambda d: d["date"])
+        if len(same) >= 3:
+            result += [document["id"] for document in same[:-1]]
+        else:
+            result += [e for e in selected if e in by_id and by_id[e]["type"] == document_type]
+    return list(dict.fromkeys(result))
+
+
 def person_selected_answer(
     state: GraphState,
     pick_client: Any,
     author_lookup: Any,
     expander: Expander | None,
     options: ExperimentOptions,
+    doc_lookup: Any = None,
 ) -> GraphState:
     """Answer a person question: the model picks the records, code reads their authors.
 
     A status condition (a property of issues or bugs) that the records cannot confirm means the
     question has no answer; roles and time frames are not verified."""
+    prompt = PERSON_SELECT_PROMPT_TOPIC if options.person_topic_kind else PERSON_SELECT_PROMPT
     response: PersonPick = pick_client.invoke(
         [
-            {"role": "system", "content": PERSON_SELECT_PROMPT},
+            {"role": "system", "content": prompt},
             {
                 "role": "user",
                 "content": (
@@ -490,13 +545,6 @@ def person_selected_answer(
     )
     retrieved_ids = set(state["retrieved_ids"])
     selected = [e for e in dict.fromkeys(response.selected_ids) if e in retrieved_ids]
-    authors = list(
-        dict.fromkeys(
-            author
-            for author in (author_lookup(state["product"], evidence_id) for evidence_id in selected)
-            if author
-        )
-    )
     # The model sometimes names an author listed in the document table instead of a record ID;
     # accept it when that employee ID really appears in the retrieved context.
     context_eids = set(EMPLOYEE_PATTERN.findall(state["context"]))
@@ -505,6 +553,26 @@ def person_selected_answer(
         for e in dict.fromkeys(response.selected_ids)
         if EMPLOYEE_PATTERN.fullmatch(e) and e in context_eids
     ]
+    if options.person_expand_docs and doc_lookup is not None:
+        documents = doc_lookup(state["product"])
+        documents_by_author: dict[str, list[str]] = {}
+        for document in documents:
+            documents_by_author.setdefault(document["author"], []).append(document["id"])
+        # A named author who wrote documents stands for those documents; then, for the previous
+        # release, every earlier document of the chosen types counts, not just the one picked.
+        selected = list(
+            dict.fromkeys(selected + [d for e in named for d in documents_by_author.get(e, [])])
+        )
+        named = [e for e in named if e not in documents_by_author]
+        if "previous" in state["question"].lower():
+            selected = previous_release_documents(selected, documents)
+    authors = list(
+        dict.fromkeys(
+            author
+            for author in (author_lookup(state["product"], evidence_id) for evidence_id in selected)
+            if author
+        )
+    )
     authors = list(dict.fromkeys(authors + named))[: options.person_max]
     status_unmet = any(c.kind == "status" and not c.supported for c in response.conditions)
     answerable = bool(authors) and not status_unmet
@@ -534,6 +602,7 @@ def answer_state(
     pr_score_client: Any = None,
     person_client: Any = None,
     author_lookup: Any = None,
+    doc_lookup: Any = None,
 ) -> GraphState:
     if options.refuse_company and state["answer_type"] == "company":
         # Company names appear nowhere in the corpus (only CUST-xxxx numbers), so any value
@@ -546,7 +615,9 @@ def answer_state(
             "raw_response": {"refused": "company names are not in the corpus"},
         }
     if options.person_select and state["answer_type"] == "person":
-        return person_selected_answer(state, person_client, author_lookup, expander, options)
+        return person_selected_answer(
+            state, person_client, author_lookup, expander, options, doc_lookup
+        )
     scored = options.pr_score_select and state["answer_type"] == "pr"
     if scored and not options.pr_qualifier_check:
         return pr_scored_answer(state, pr_score_client, expander, options)
@@ -618,6 +689,77 @@ def answer_state(
     }
 
 
+MAX_CONTEXT_RECORDS = 400
+SLACK_ID_PATTERN = re.compile(r"^\d{8}-\d+-")
+
+
+GroupScoring = tuple[list[tuple[str, str, list[str]]], dict[int, int]]
+
+
+def score_groups(
+    state: GraphState, group_client: Any, candidates_of: Any
+) -> GroupScoring:
+    """Candidate conversation groups of a question and the model's 0-10 score for each."""
+    candidates = candidates_of(state["product"], state["question"])
+    if not candidates:
+        return candidates, {}
+    listing = "\n".join(f"[{number}] {digest}" for number, (_, digest, _) in enumerate(candidates))
+    response: GroupScores = group_client.invoke(
+        [
+            {"role": "system", "content": GROUP_SCORE_PROMPT},
+            {
+                "role": "user",
+                "content": f"Question: {state['question']}\n\nCandidates:\n{listing}",
+            },
+        ]
+    )
+    scores = {item.number: item.score for item in response.scores if 0 <= item.number < len(candidates)}
+    return candidates, scores
+
+
+def selected_group_ids(scoring: GroupScoring, threshold: int) -> list[str]:
+    candidates, scores = scoring
+    return [
+        record_id
+        for number, (_, _, record_ids) in enumerate(candidates)
+        if scores.get(number, 0) >= threshold
+        for record_id in record_ids
+    ]
+
+
+def group_selected_evidence(
+    result: GraphState, scoring: GroupScoring, options: ExperimentOptions
+) -> GraphState:
+    """Replace the Slack evidence of a row with the candidate conversation groups scored at or
+    above the threshold. Non-Slack records already chosen (PRs, documents, transcripts) are kept."""
+    candidates, scores = scoring
+    selected = selected_group_ids(scoring, options.group_threshold)
+    kept = [e for e in result.get("evidence_ids", []) if not SLACK_ID_PATTERN.match(e)]
+    return {
+        **result,
+        "evidence_ids": list(dict.fromkeys(selected + kept)),
+        "raw_response": {
+            **result.get("raw_response", {}),
+            "group_scores": {candidates[n][0]: s for n, s in scores.items()},
+        },
+    }
+
+
+def group_context_state(
+    state: GraphState, scoring: GroupScoring, record_text: Any, options: ExperimentOptions
+) -> GraphState:
+    """Answer from the full text of the selected groups instead of the top-10 records."""
+    selected = selected_group_ids(scoring, options.group_threshold)[:MAX_CONTEXT_RECORDS]
+    if not selected:
+        return state
+    blocks = [f"[Evidence ID: {e}]\n{record_text(state['product'], e)}" for e in selected]
+    return {
+        **state,
+        "context": "\n\n---\n\n".join(blocks),
+        "retrieved_ids": list(dict.fromkeys(selected + state["retrieved_ids"])),
+    }
+
+
 def build_graph(
     model: str = DEFAULT_MODEL,
     options: ExperimentOptions = ExperimentOptions(),
@@ -665,6 +807,14 @@ def build_graph(
         if options.person_docs and options.person_select
         else None
     )
+    doc_lookup = (
+        create_document_lookup(data_dir=DATA_DIR)
+        if options.person_docs and options.person_select and options.person_expand_docs
+        else None
+    )
+    group_client = create_structured_client(model, GroupScores) if options.group_select else None
+    candidates_of = create_group_candidates(data_dir=DATA_DIR) if options.group_select else None
+    record_text = create_record_text(data_dir=DATA_DIR) if options.group_context else None
     expander = create_expander(data_dir=DATA_DIR)
     structured_client = create_structured_client(
         model,
@@ -676,9 +826,17 @@ def build_graph(
         "retrieve",
         lambda state: retrieve_state(state, retriever, seed_retriever, pr_filter_client),
     )
-    graph.add_node(
-        "answer",
-        lambda state: answer_state(
+    def answer_node(state: GraphState) -> GraphState:
+        scoring: GroupScoring | None = None
+        if (
+            options.group_select
+            and options.group_context
+            and state["answer_type"] == "content"
+        ):
+            # Read the selected conversations in full, then answer from them.
+            scoring = score_groups(state, group_client, candidates_of)
+            state = group_context_state(state, scoring, record_text, options)
+        result = answer_state(
             state,
             structured_client,
             expander,
@@ -686,8 +844,18 @@ def build_graph(
             pr_score_client,
             person_client,
             author_lookup,
-        ),
-    )
+            doc_lookup,
+        )
+        if options.group_select and (
+            result["predicted_answerable"]
+            or (options.company_evidence and state["answer_type"] == "company")
+        ):
+            if scoring is None:
+                scoring = score_groups(state, group_client, candidates_of)
+            return group_selected_evidence(result, scoring, options)
+        return result
+
+    graph.add_node("answer", answer_node)
     graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "answer")
     graph.add_edge("answer", END)
@@ -848,6 +1016,19 @@ def parse_args() -> argparse.Namespace:
         "question and code returns their authors; unconfirmed status conditions refuse.",
     )
     parser.add_argument(
+        "--person-expand-docs",
+        action="store_true",
+        help="With --person-select: for 'previous release' questions use every earlier document "
+        "of the chosen type (all but the newest), and treat a named author as that author's "
+        "documents.",
+    )
+    parser.add_argument(
+        "--person-topic-kind",
+        action="store_true",
+        help="With --person-select: a condition about what the issues are about is a topic "
+        "and never causes a refusal; only lifecycle status conditions do.",
+    )
+    parser.add_argument(
         "--refuse-company",
         action="store_true",
         help="Refuse questions that ask for company names (they are not in the corpus), "
@@ -869,6 +1050,24 @@ def parse_args() -> argparse.Namespace:
         "--person-docs",
         action="store_true",
         help="Person questions: add the document table and PR records, with a role prompt.",
+    )
+    parser.add_argument(
+        "--group-select",
+        action="store_true",
+        help="Answered rows: the model scores candidate conversation groups and the Slack "
+        "evidence is the groups at or above --group-threshold.",
+    )
+    parser.add_argument("--group-threshold", type=int, default=6)
+    parser.add_argument(
+        "--group-context",
+        action="store_true",
+        help="With --group-select, content questions are answered from the full text of the "
+        "selected groups instead of the top-10 records.",
+    )
+    parser.add_argument(
+        "--company-evidence",
+        action="store_true",
+        help="With --group-select, also attach scored evidence to refused company questions.",
     )
     parser.add_argument(
         "--trace",
@@ -905,6 +1104,12 @@ def main() -> None:
             group_docs=args.group_docs,
             person_select=args.person_select,
             refuse_company=args.refuse_company,
+            person_expand_docs=args.person_expand_docs,
+            person_topic_kind=args.person_topic_kind,
+            group_select=args.group_select,
+            group_threshold=args.group_threshold,
+            company_evidence=args.company_evidence,
+            group_context=args.group_context,
         ),
     )
     inference(

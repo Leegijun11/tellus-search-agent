@@ -1,0 +1,215 @@
+{
+  "evaluated": 101,
+  "missing": 0,
+  "overall_score": 45.3,
+  "answerable_score": 34.53,
+  "evidence_micro_f1": 13.74,
+  "evidence_micro_counts": {
+    "true_positives": 577,
+    "false_positives": 3039,
+    "false_negatives": 4206
+  },
+  "evidence_precision": 15.96,
+  "evidence_recall": 12.06,
+  "evidence_by_type": {
+    "company": {
+      "true_positives": 0,
+      "false_positives": 0,
+      "false_negatives": 1520,
+      "f1": 0.0
+    },
+    "content": {
+      "true_positives": 256,
+      "false_positives": 581,
+      "false_negatives": 864,
+      "f1": 26.16
+    },
+    "person": {
+      "true_positives": 235,
+      "false_positives": 1058,
+      "false_negatives": 1302,
+      "f1": 16.61
+    },
+    "pr": {
+      "true_positives": 86,
+      "false_positives": 791,
+      "false_negatives": 347,
+      "f1": 13.13
+    },
+    "unanswerable": {
+      "true_positives": 0,
+      "false_positives": 609,
+      "false_negatives": 0,
+      "f1": 0.0
+    },
+    "url": {
+      "true_positives": 0,
+      "false_positives": 0,
+      "false_negatives": 173,
+      "f1": 0.0
+    }
+  },
+  "abstention": {
+    "answerable_rows": 63,
+    "answerable_refused": 28,
+    "unanswerable_rows": 38,
+    "unanswerable_answered": 6,
+    "answerable_refused_by_type": {
+      "company": {
+        "rows": 12,
+        "refused": 12
+      },
+      "content": {
+        "rows": 17,
+        "refused": 8
+      },
+      "person": {
+        "rows": 19,
+        "refused": 6
+      },
+      "pr": {
+        "rows": 13,
+        "refused": 0
+      },
+      "url": {
+        "rows": 2,
+        "refused": 2
+      }
+    }
+  },
+  "list_micro_f1": 50.69,
+  "list_micro_counts": {
+    "true_positives": 73,
+    "false_positives": 65,
+    "false_negatives": 77
+  },
+  "structured_micro_f1": 40.39,
+  "structured_micro_counts": {
+    "true_positives": 41,
+    "false_positives": 50,
+    "false_negatives": 71
+  },
+  "content_llm_judge_score": 0.1865,
+  "content_llm_judge_percent": 18.65,
+  "content_judge_model": "gpt-5.6-luna",
+  "by_type": {
+    "company": {
+      "count": 12,
+      "score": 0.0,
+      "metric": "micro_f1"
+    },
+    "content": {
+      "count": 17,
+      "score": 18.65,
+      "metric": "llm_judge"
+    },
+    "person": {
+      "count": 19,
+      "score": 57.5,
+      "metric": "micro_f1"
+    },
+    "pr": {
+      "count": 13,
+      "score": 55.38,
+      "metric": "micro_f1"
+    },
+    "unanswerable": {
+      "count": 38,
+      "score": 75.29,
+      "metric": "micro_f1"
+    },
+    "url": {
+      "count": 2,
+      "score": 0.0,
+      "metric": "micro_f1"
+    }
+  },
+  "content_judgements": [
+    {
+      "id": "AutoTuneForce:answerable:014",
+      "score": 0.35,
+      "reason": "The candidate partially matches the reference by mentioning updated/new encryption methods and quantum-related security concerns. However, it omits the required blockchain role-based access control (RBAC) feature and adds WebSockets and refactored quantum-processing algorithms, which are not supported by the reference."
+    },
+    {
+      "id": "ForecastForce:answerable:005",
+      "score": 0.0,
+      "reason": "The candidate does not report the reference issues: an overwhelming castAIX user interface for new users and performance degradation with large datasets causing slower processing and delayed forecasts. It instead says no specific issues were identified and lists unrelated issues."
+    },
+    {
+      "id": "EdgeForce:answerable:013",
+      "score": 0.4,
+      "reason": "The candidate correctly mentions the foundational RESTful API structure and necessary libraries/configurations, with compatible detail about a basic HTTP server. However, it omits the required local-data retrieval endpoints, real-time insights, detailed documentation, and third-party usage instructions, and adds unsupported JWT/authentication claims."
+    },
+    {
+      "id": "ForecastForce:answerable:028",
+      "score": 0.0,
+      "reason": "The candidate answer is empty and does not identify the unresolved Cross-Site Scripting (XSS) issue in the Login Page."
+    },
+    {
+      "id": "AnomalyForce:answerable:003",
+      "score": 0.0,
+      "reason": "The candidate answer is empty and does not mention either suggested change: clarifying continuous innovation or adding data privacy and security risks."
+    },
+    {
+      "id": "AnomalyForce:answerable:019",
+      "score": 0.0,
+      "reason": "The candidate lists unrelated proposed features and omits the referenced unimplemented real-time alert enhancements: WebSockets, a new API endpoint, a notification panel, JSON formatting, and Kafka stream optimization."
+    },
+    {
+      "id": "EdgeForce:answerable:012",
+      "score": 0.82,
+      "reason": "The candidate includes the hardware compatibility-check module, supported sensor-type checks, and assessment of required hardware specifications. However, it does not explicitly identify verification of device compatibility with EF_AIX, and it adds extra claims about documentation, integration tests, and new sensor protocols not present in the reference."
+    },
+    {
+      "id": "SearchFlow:answerable:013",
+      "score": 1.0,
+      "reason": "The candidate accurately includes all weaknesses from the reference for SlackSense, SmartSearch for Slack, and InsightBot for Slack, with no material omissions or contradictions. The added evidence identifiers are compatible and do not change the answer."
+    },
+    {
+      "id": "ForecastForce:answerable:027",
+      "score": 0.0,
+      "reason": "The candidate answer is empty and does not identify the reported bug, \"Database Deadlock During Concurrent Forecast Requests.\""
+    },
+    {
+      "id": "EdgeForce:answerable:017",
+      "score": 0.0,
+      "reason": "The candidate does not identify the JWT-related features in the reference answer. It instead claims no such features were added and discusses unrelated sensor and error-handling changes."
+    },
+    {
+      "id": "SearchForce:answerable:004",
+      "score": 0.0,
+      "reason": "The candidate answer is empty and does not mention any of the three reported issues: slow peak-time search performance, difficulty customizing search parameters, or occasional search unavailability."
+    },
+    {
+      "id": "AutoTuneForce:answerable:006",
+      "score": 0.0,
+      "reason": "The candidate answer is empty and does not mention any of the customer-highlighted strengths from the reference."
+    },
+    {
+      "id": "ForecastForce:answerable:022",
+      "score": 0.0,
+      "reason": "The candidate does not identify the referenced unimplemented feature, namely enhanced forecasting algorithms involving advanced/ensemble ML, anomaly detection, prediction refinement, accuracy improvements, and feature engineering. It instead lists unrelated proposed features and says implementation status is unestablished."
+    },
+    {
+      "id": "AnomalyForce:answerable:006",
+      "score": 0.6,
+      "reason": "The answer accurately covers most listed features for InsightGuard and PatternPulse, but it omits OutlierWatch entirely, including its AI-driven insights, historical trend analysis, cloud-platform integration, reporting/visualization, and collaboration tools. The added IBM Watson statement is not part of the reference answer and is irrelevant to the requested features."
+    },
+    {
+      "id": "EdgeForce:answerable:006",
+      "score": 0.0,
+      "reason": "The candidate answer is empty and does not identify any of the customer-highlighted strengths."
+    },
+    {
+      "id": "AnomalyForce:answerable:001",
+      "score": 0.0,
+      "reason": "The candidate answer is empty and does not mention any of the three suggested changes."
+    },
+    {
+      "id": "SearchFlow:answerable:007",
+      "score": 0.0,
+      "reason": "The candidate answer is empty and does not mention either suggested change: clarifying chAIX's handling of ambiguous queries or specifying a timeline for regular updates."
+    }
+  ],
+  "missing_ids": []
+}
