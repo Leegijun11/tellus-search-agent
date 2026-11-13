@@ -30,7 +30,9 @@ OUTPUT_PATHS = {
     "development": HERB_DIR / "results" / "development.jsonl",
     "public": HERB_DIR / "results" / "public.jsonl",
     "private": HERB_DIR / "results" / "private.jsonl",
+    "challenge": HERB_DIR / "results" / "challenge.jsonl",
 }
+DATASET_PATHS = {"challenge": HERB_DIR / "challenge_template.jsonl"}
 UNANSWERABLE_VALUE = "unanswerable"
 
 URL_PATTERN = re.compile(r"https?://[^\s)\]}>\"']+")
@@ -700,18 +702,41 @@ def prediction_row(dataset_row: dict[str, Any], state: GraphState) -> dict[str, 
     }
 
 
+def read_finished_rows(path: Path) -> list[dict[str, Any]]:
+    """Read the rows already written by an interrupted run, dropping a half-written last line."""
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            break
+    path.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+    return rows
+
+
 def inference(
     graph: Any,
     dataset: list[dict[str, Any]],
     output_path: Path,
     trace_path: Path | None = None,
+    resume: bool = False,
 ) -> list[dict[str, Any]]:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     predictions: list[dict[str, Any]] = []
+    finished = (
+        {row["id"] for row in read_finished_rows(output_path)}
+        if resume and output_path.exists()
+        else set()
+    )
+    mode = "a" if finished else "w"
 
-    with output_path.open("w", encoding="utf-8") as output_file:
-        trace_file = trace_path.open("w", encoding="utf-8") if trace_path else None
+    with output_path.open(mode, encoding="utf-8") as output_file:
+        trace_file = trace_path.open(mode, encoding="utf-8") if trace_path else None
         for completed_count, dataset_row in enumerate(dataset, start=1):
+            if dataset_row["id"] in finished:
+                continue
             state = graph.invoke(
                 {
                     "question": dataset_row["question"],
@@ -741,8 +766,13 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run local HERB search with LangGraph")
     parser.add_argument(
         "--split",
-        choices=("development", "public", "private"),
+        choices=("development", "public", "private", "challenge"),
         default="development",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue an interrupted run: keep the rows already in --output and skip their IDs.",
     )
     parser.add_argument(
         "--model",
@@ -833,7 +863,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    dataset = load_jsonl(HERB_DIR / f"{args.split}.jsonl")
+    dataset = load_jsonl(DATASET_PATHS.get(args.split, HERB_DIR / f"{args.split}.jsonl"))
     if args.only_types:
         dataset = [
             row for row in dataset if infer_answer_type(row["question"]) in args.only_types
@@ -864,6 +894,7 @@ def main() -> None:
         dataset,
         args.output or OUTPUT_PATHS[args.split],
         args.trace,
+        args.resume,
     )
 
 
