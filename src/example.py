@@ -187,6 +187,7 @@ class ExperimentOptions:
     group_docs: bool = False
     person_select: bool = False
     person_max: int = 6
+    refuse_company: bool = False
 
 
 SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
@@ -534,6 +535,16 @@ def answer_state(
     person_client: Any = None,
     author_lookup: Any = None,
 ) -> GraphState:
+    if options.refuse_company and state["answer_type"] == "company":
+        # Company names appear nowhere in the corpus (only CUST-xxxx numbers), so any value
+        # would be a guess; refuse without calling the model.
+        return {
+            "predicted_answerable": False,
+            "predicted_values": [UNANSWERABLE_VALUE],
+            "predicted_answer": "",
+            "evidence_ids": [],
+            "raw_response": {"refused": "company names are not in the corpus"},
+        }
     if options.person_select and state["answer_type"] == "person":
         return person_selected_answer(state, person_client, author_lookup, expander, options)
     scored = options.pr_score_select and state["answer_type"] == "pr"
@@ -837,6 +848,12 @@ def parse_args() -> argparse.Namespace:
         "question and code returns their authors; unconfirmed status conditions refuse.",
     )
     parser.add_argument(
+        "--refuse-company",
+        action="store_true",
+        help="Refuse questions that ask for company names (they are not in the corpus), "
+        "without calling the model and without evidence.",
+    )
+    parser.add_argument(
         "--only-types",
         nargs="+",
         choices=("person", "company", "pr", "url", "content"),
@@ -887,6 +904,7 @@ def main() -> None:
             pr_qualifier_check=args.pr_qualifier_check,
             group_docs=args.group_docs,
             person_select=args.person_select,
+            refuse_company=args.refuse_company,
         ),
     )
     inference(
