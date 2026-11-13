@@ -150,6 +150,7 @@ class ExperimentOptions:
     pr_score_select: bool = False
     pr_score_threshold: int = 7
     pr_score_max: int = 5
+    pr_qualifier_check: bool = False
 
 
 SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
@@ -344,8 +345,21 @@ def pr_scored_answer(
     score_client: Any,
     expander: Expander | None,
     options: ExperimentOptions,
+    qualifier_unmet: bool = False,
+    check: dict[str, Any] | None = None,
 ) -> GraphState:
-    """Answer a PR question by scoring every candidate and keeping those above a threshold."""
+    """Answer a PR question by scoring every candidate and keeping those above a threshold.
+
+    A qualifier (a reason, time frame, count, ...) that the candidate records cannot confirm
+    means the question has no answer, however well the candidates match the topic."""
+    if qualifier_unmet:
+        return {
+            "predicted_answerable": False,
+            "predicted_values": [UNANSWERABLE_VALUE],
+            "predicted_answer": "",
+            "evidence_ids": [],
+            "raw_response": {"scores": {}, "check": check, "qualifier_unmet": True},
+        }
     response: PRScores = score_client.invoke(
         [
             {"role": "system", "content": PR_SCORE_PROMPT},
@@ -377,7 +391,7 @@ def pr_scored_answer(
         "predicted_values": [urls[e] for e in selected] if answerable else [UNANSWERABLE_VALUE],
         "predicted_answer": "",
         "evidence_ids": evidence_ids,
-        "raw_response": {"scores": scores},
+        "raw_response": {"scores": scores, "check": check, "qualifier_unmet": False},
     }
 
 
@@ -388,7 +402,8 @@ def answer_state(
     options: ExperimentOptions = ExperimentOptions(),
     pr_score_client: Any = None,
 ) -> GraphState:
-    if options.pr_score_select and state["answer_type"] == "pr":
+    scored = options.pr_score_select and state["answer_type"] == "pr"
+    if scored and not options.pr_qualifier_check:
         return pr_scored_answer(state, pr_score_client, expander, options)
     system_prompt = CHECKED_SYSTEM_PROMPT if options.check_conditions else SYSTEM_PROMPT
     if options.route_pr and state["answer_type"] == "pr":
@@ -410,6 +425,15 @@ def answer_state(
         ]
     )
 
+    if scored:
+        # Only the condition check is used from this call; the values come from the scoring.
+        unmet = any(
+            condition.kind == "qualifier" and not condition.supported
+            for condition in getattr(response, "conditions", [])
+        )
+        return pr_scored_answer(
+            state, pr_score_client, expander, options, unmet, response.model_dump()
+        )
     retrieved_ids = set(state["retrieved_ids"])
     if options.check_conditions:
         answerable = answerable_by_rule(response, retrieved_ids, options.condition_rule)
@@ -621,6 +645,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pr-score-threshold", type=int, default=7)
     parser.add_argument("--pr-score-max", type=int, default=5)
     parser.add_argument(
+        "--pr-qualifier-check",
+        action="store_true",
+        help="With --pr-score-select and --check-conditions: refuse a PR question when a "
+        "qualifier (reason, time frame, count, ...) is unsupported by the candidates.",
+    )
+    parser.add_argument(
         "--person-docs",
         action="store_true",
         help="Person questions: add the document table and PR records, with a role prompt.",
@@ -652,6 +682,7 @@ def main() -> None:
             pr_score_select=args.pr_score_select,
             pr_score_threshold=args.pr_score_threshold,
             pr_score_max=args.pr_score_max,
+            pr_qualifier_check=args.pr_qualifier_check,
         ),
     )
     inference(
