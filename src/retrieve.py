@@ -27,7 +27,7 @@ BM25Index = tuple[
 ]
 SearchResult = tuple[float, Artifact]
 Retriever = Callable[[str, str], tuple[str, list[str]]]
-TypedRetriever = Callable[[str, str, str], tuple[str, list[str]]]
+TypedRetriever = Callable[..., tuple[str, list[str]]]
 Expander = Callable[[str, list[str]], list[str]]
 
 
@@ -131,8 +131,28 @@ def create_retriever(
     return retrieve_product
 
 
-PR_TOP_K = 50
+PR_TOP_K = 30
 PERSON_PR_TOP_K = 20
+
+
+def pr_matches(artifact: Artifact, pr_filter: dict[str, str]) -> bool:
+    """Check a PR record's status fields (not its topic) against a status filter."""
+    text = artifact["text"]
+    state = re.search(r"^State: (\w+)", text, flags=re.MULTILINE)
+    merged = re.search(r"^Merged: (\w+)", text, flags=re.MULTILINE)
+    approved = re.search(r"^- APPROVED by", text, flags=re.MULTILINE) is not None
+    if pr_filter.get("state", "any") != "any":
+        if (state.group(1).lower() if state else "") != pr_filter["state"]:
+            return False
+    if pr_filter.get("merged", "any") != "any":
+        if (merged is not None and merged.group(1).lower() == "true") != (
+            pr_filter["merged"] == "yes"
+        ):
+            return False
+    if pr_filter.get("approved", "any") != "any":
+        if approved != (pr_filter["approved"] == "yes"):
+            return False
+    return True
 
 
 def document_table(documents: list[Artifact]) -> tuple[str, list[str]]:
@@ -156,22 +176,34 @@ def create_typed_retriever(
 ) -> TypedRetriever:
     """Retrieve per answer type: PR questions search PR records only; person questions
     also get the product's document table and PR records."""
-    cache: dict[str, tuple[BM25Index, BM25Index, tuple[str, list[str]]]] = {}
+    cache: dict[str, tuple[BM25Index, BM25Index, list[Artifact], tuple[str, list[str]]]] = {}
 
-    def retrieve_typed(product: str, question: str, answer_type: str) -> tuple[str, list[str]]:
+    def retrieve_typed(
+        product: str,
+        question: str,
+        answer_type: str,
+        pr_filter: dict[str, str] | None = None,
+    ) -> tuple[str, list[str]]:
         if product not in cache:
             artifacts = load_preprocessed_artifacts(
                 product,
                 data_dir=data_dir,
             )
+            prs = [a for a in artifacts if a["source"] == "prs"]
             cache[product] = (
                 build_bm25_index(artifacts),
-                build_bm25_index([a for a in artifacts if a["source"] == "prs"]),
+                build_bm25_index(prs),
+                prs,
                 document_table([a for a in artifacts if a["source"] == "documents"]),
             )
-        index, pr_index, table = cache[product]
+        index, pr_index, prs, table = cache[product]
 
         if route_pr and answer_type == "pr":
+            if pr_filter:
+                # Filter by status fields first, then rank the survivors by topic.
+                matching = [a for a in prs if pr_matches(a, pr_filter)]
+                if matching:
+                    return retrieve_bm25(build_bm25_index(matching), question, top_k=PR_TOP_K)
             return retrieve_bm25(pr_index, question, top_k=PR_TOP_K)
         if person_docs and answer_type == "person":
             merged = {

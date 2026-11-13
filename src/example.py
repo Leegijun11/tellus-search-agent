@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from retrieve import (
     Expander,
+    Retriever,
     TypedRetriever,
     create_expander,
     create_retriever,
@@ -47,6 +48,8 @@ GraphState = TypedDict(
         "predicted_answer": str,
         "evidence_ids": list[str],
         "raw_response": dict[str, Any],
+        "pr_filter": dict[str, str] | None,
+        "evidence_seed_ids": list[str],
     },
     total=False,
 )
@@ -107,6 +110,20 @@ class CheckedAnswer(BaseModel):
     evidence_ids: list[str] = Field(description="IDs of records that directly support the answer.")
 
 
+class PRFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["open", "closed", "any"] = Field(
+        description="Required PR state, or any if the question does not state one."
+    )
+    merged: Literal["yes", "no", "any"] = Field(
+        description="yes if the PRs must be merged, no if they must not be, otherwise any."
+    )
+    approved: Literal["yes", "no", "any"] = Field(
+        description="yes if the PRs must have an approving review, no if not, otherwise any."
+    )
+
+
 @dataclass(frozen=True)
 class ExperimentOptions:
     clear_evidence_on_refusal: bool = False
@@ -115,6 +132,8 @@ class ExperimentOptions:
     condition_rule: str = "target"
     route_pr: bool = False
     person_docs: bool = False
+    pr_status_filter: bool = False
+    pr_search_evidence: bool = False
 
 
 SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
@@ -131,6 +150,17 @@ The retrieved records for this question are pull requests. Use each PR's State, 
 Mergeable and Reviews fields to check any status condition in the question (for example approved,
 merged, or still open), and its title and summary to check the topic. Put the URL of every PR that
 matches both the topic and the status conditions in values.
+"""
+
+PR_FILTER_PROMPT = """Extract the status conditions that a question about pull requests (PRs) places
+on them. Ignore the topic; look only at status.
+- state: open or closed if the question requires it, otherwise any.
+- merged: yes if the PRs must already be merged, no if they must not be merged yet, otherwise any.
+- approved: yes if the PRs must have at least one approving review, no if they must not, otherwise
+  any.
+The conditions describe each PR's current status. A PR that "needs to be" merged or closed has not
+reached that state yet, so it is still open (and not merged). Use any for anything the question
+does not state.
 """
 
 PERSON_PROMPT = """
@@ -246,14 +276,32 @@ def create_structured_client(model: str, schema: type[BaseModel] = GeneratedAnsw
     )
 
 
-def retrieve_state(state: GraphState, retriever: TypedRetriever) -> GraphState:
+def retrieve_state(
+    state: GraphState,
+    retriever: TypedRetriever,
+    seed_retriever: Retriever | None = None,
+    pr_filter_client: Any = None,
+) -> GraphState:
     answer_type = infer_answer_type(state["question"])
-    context, evidence_ids = retriever(state["product"], state["question"], answer_type)
-    return {
+    pr_filter = None
+    if pr_filter_client is not None and answer_type == "pr":
+        pr_filter = pr_filter_client.invoke(
+            [
+                {"role": "system", "content": PR_FILTER_PROMPT},
+                {"role": "user", "content": f"Question: {state['question']}"},
+            ]
+        ).model_dump()
+    context, evidence_ids = retriever(state["product"], state["question"], answer_type, pr_filter)
+    result: GraphState = {
         "answer_type": answer_type,
         "context": context,
         "retrieved_ids": evidence_ids,
+        "pr_filter": pr_filter,
     }
+    if seed_retriever is not None and answer_type == "pr":
+        # The answer is picked from PR records, but gold evidence is mostly Slack and meetings.
+        result["evidence_seed_ids"] = seed_retriever(state["product"], state["question"])[1]
+    return result
 
 
 def answer_state(
@@ -304,7 +352,12 @@ def answer_state(
         )
     )
     if answerable and options.expand_evidence:
-        evidence_ids = expander(state["product"], state["retrieved_ids"])
+        seed_ids = state.get("evidence_seed_ids")
+        if seed_ids:
+            expanded = expander(state["product"], seed_ids)
+            evidence_ids = list(dict.fromkeys(expanded + evidence_ids))
+        else:
+            evidence_ids = expander(state["product"], state["retrieved_ids"])
     elif not answerable and options.clear_evidence_on_refusal:
         evidence_ids = []
     return {
@@ -331,9 +384,22 @@ def build_graph(
             data_dir=DATA_DIR,
         )
 
-        def retriever(product: str, question: str, answer_type: str) -> tuple[str, list[str]]:
+        def retriever(
+            product: str,
+            question: str,
+            answer_type: str,
+            pr_filter: dict[str, str] | None = None,
+        ) -> tuple[str, list[str]]:
             return base_retriever(product, question)
 
+    seed_retriever = (
+        create_retriever(data_dir=DATA_DIR) if options.route_pr and options.pr_search_evidence else None
+    )
+    pr_filter_client = (
+        create_structured_client(model, PRFilter)
+        if options.route_pr and options.pr_status_filter
+        else None
+    )
     expander = create_expander(data_dir=DATA_DIR)
     structured_client = create_structured_client(
         model,
@@ -341,7 +407,10 @@ def build_graph(
     )
 
     graph = StateGraph(GraphState)
-    graph.add_node("retrieve", lambda state: retrieve_state(state, retriever))
+    graph.add_node(
+        "retrieve",
+        lambda state: retrieve_state(state, retriever, seed_retriever, pr_filter_client),
+    )
     graph.add_node(
         "answer",
         lambda state: answer_state(state, structured_client, expander, options),
@@ -394,7 +463,11 @@ def inference(
             output_file.write(json.dumps(row, ensure_ascii=False) + "\n")
             output_file.flush()
             if trace_file:
-                trace = {"id": row["id"], "raw_response": state["raw_response"]}
+                trace = {
+                    "id": row["id"],
+                    "raw_response": state["raw_response"],
+                    "pr_filter": state.get("pr_filter"),
+                }
                 trace_file.write(json.dumps(trace, ensure_ascii=False) + "\n")
                 trace_file.flush()
             print(f"[{completed_count}/{len(dataset)}] {row['id']}", flush=True)
@@ -445,6 +518,16 @@ def parse_args() -> argparse.Namespace:
         help="PR questions: search PR records only (top 50) with a PR-specific prompt.",
     )
     parser.add_argument(
+        "--pr-status-filter",
+        action="store_true",
+        help="With --route-pr: the model extracts the status conditions, code filters PRs by them.",
+    )
+    parser.add_argument(
+        "--pr-search-evidence",
+        action="store_true",
+        help="With --route-pr: take evidence from the regular search (plus cited PRs), not PRs only.",
+    )
+    parser.add_argument(
         "--person-docs",
         action="store_true",
         help="Person questions: add the document table and PR records, with a role prompt.",
@@ -471,6 +554,8 @@ def main() -> None:
             condition_rule=args.condition_rule,
             route_pr=args.route_pr,
             person_docs=args.person_docs,
+            pr_status_filter=args.pr_status_filter,
+            pr_search_evidence=args.pr_search_evidence,
         ),
     )
     inference(
