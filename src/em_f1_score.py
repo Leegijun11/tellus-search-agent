@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 from typing import Iterable
+import unicodedata
 
 
 F1Counts = tuple[int, int, int]
 UNANSWERABLE_VALUE = "unanswerable"
+
+
+def normalize_value(value: object) -> str:
+    """Lowercase, drop punctuation, and collapse whitespace (the server's value rule)."""
+    text = "".join(
+        char for char in str(value).lower() if not unicodedata.category(char).startswith("P")
+    )
+    return " ".join(text.split())
 
 
 def prediction_values_for_f1(prediction: dict) -> list[str]:
@@ -23,14 +32,14 @@ def prediction_values_for_f1(prediction: dict) -> list[str]:
 
 
 def exact_match(reference: Iterable[str], prediction: Iterable[str]) -> float:
-    """Return 1 when the two exact value sets match, otherwise 0."""
-    true_set = {str(value) for value in reference}
-    predicted_set = {str(value) for value in prediction}
+    """Return 1 when the two normalized value sets match, otherwise 0."""
+    true_set = {normalize_value(value) for value in reference}
+    predicted_set = {normalize_value(value) for value in prediction}
     return float(true_set == predicted_set)
 
 
 def set_f1(reference: Iterable[str], prediction: Iterable[str]) -> float:
-    """Compute set F1 without normalizing identifier-like values."""
+    """Compute set F1 over normalized values."""
     return f1_from_counts(*set_f1_counts(reference, prediction))
 
 
@@ -39,8 +48,20 @@ def set_f1_counts(
     prediction: Iterable[str],
 ) -> F1Counts:
     """Return true-positive, false-positive, and false-negative counts."""
-    true_set = {str(value) for value in reference}
-    predicted_set = {str(value) for value in prediction}
+    true_set = {normalize_value(value) for value in reference}
+    predicted_set = {normalize_value(value) for value in prediction}
+    return _set_counts(true_set, predicted_set)
+
+
+def evidence_counts(
+    reference: Iterable[str],
+    prediction: Iterable[str],
+) -> F1Counts:
+    """Return counts over exact, case-sensitive record IDs (no normalization)."""
+    return _set_counts({str(value) for value in reference}, {str(value) for value in prediction})
+
+
+def _set_counts(true_set: set[str], predicted_set: set[str]) -> F1Counts:
     true_positives = len(true_set & predicted_set)
     false_positives = len(predicted_set - true_set)
     false_negatives = len(true_set - predicted_set)

@@ -7,11 +7,17 @@ import json
 import os
 from pathlib import Path
 
-from em_f1_score import f1_from_counts, prediction_values_for_f1, set_f1_counts
+from em_f1_score import (
+    evidence_counts,
+    f1_from_counts,
+    prediction_values_for_f1,
+    set_f1_counts,
+)
 from llm_as_a_judge import (
     DEFAULT_JUDGE_MODEL,
     ContentJudge,
     ContentJudgeProtocol,
+    is_content_row,
     judge_content_answers,
 )
 
@@ -36,7 +42,7 @@ def evaluate_predictions(
 ) -> dict:
     predictions_by_id = {row["id"]: row for row in predictions}
     has_content = any(
-        isinstance(row["ground_truth"], str)
+        is_content_row(row)
         and row["id"] in predictions_by_id
         for row in dataset
     )
@@ -64,6 +70,15 @@ def evaluate_predictions(
     content_scores: list[float] = []
     content_judgements: list[dict] = []
     missing: list[str] = []
+    evidence_total = [0, 0, 0]
+    evidence_by_type: dict[str, list[int]] = {}
+    abstention = {
+        "answerable_rows": 0,
+        "answerable_refused": 0,
+        "unanswerable_rows": 0,
+        "unanswerable_answered": 0,
+    }
+    refused_by_type: dict[str, list[int]] = {}
 
     for row in dataset:
         prediction = predictions_by_id.get(row["id"])
@@ -72,7 +87,24 @@ def evaluate_predictions(
             continue
         evaluated += 1
 
-        if isinstance(row["ground_truth"], str):
+        row_evidence = evidence_counts(row["citations"], prediction["evidence_ids"])
+        type_evidence = evidence_by_type.setdefault(row["type"], [0, 0, 0])
+        for index, count in enumerate(row_evidence):
+            evidence_total[index] += count
+            type_evidence[index] += count
+
+        if row["answerable"]:
+            abstention["answerable_rows"] += 1
+            refused = not prediction["predicted_answerable"]
+            abstention["answerable_refused"] += int(refused)
+            type_refused = refused_by_type.setdefault(row["type"], [0, 0])
+            type_refused[0] += 1
+            type_refused[1] += int(refused)
+        else:
+            abstention["unanswerable_rows"] += 1
+            abstention["unanswerable_answered"] += int(prediction["predicted_answerable"])
+
+        if is_content_row(row):
             judgement = content_judgements_by_id[row["id"]]
             score = judgement.score
             content_scores.append(score)
@@ -155,11 +187,41 @@ def evaluate_predictions(
             "score": round(percent(content_score), 2),
             "metric": "llm_judge",
         }
+    evidence_micro_f1 = f1_from_counts(*evidence_total) if evaluated else 0.0
+    evidence_hits = evidence_total[0]
     return {
         "evaluated": evaluated,
         "missing": len(missing),
         "overall_score": round(percent(overall_score), 2),
         "answerable_score": round(percent(answerable_score), 2),
+        "evidence_micro_f1": round(percent(evidence_micro_f1), 2),
+        "evidence_micro_counts": {
+            "true_positives": evidence_total[0],
+            "false_positives": evidence_total[1],
+            "false_negatives": evidence_total[2],
+        },
+        "evidence_precision": round(
+            percent(evidence_hits / max(evidence_hits + evidence_total[1], 1)), 2
+        ),
+        "evidence_recall": round(
+            percent(evidence_hits / max(evidence_hits + evidence_total[2], 1)), 2
+        ),
+        "evidence_by_type": {
+            answer_type: {
+                "true_positives": counts[0],
+                "false_positives": counts[1],
+                "false_negatives": counts[2],
+                "f1": round(percent(f1_from_counts(*counts)), 2),
+            }
+            for answer_type, counts in sorted(evidence_by_type.items())
+        },
+        "abstention": {
+            **abstention,
+            "answerable_refused_by_type": {
+                answer_type: {"rows": counts[0], "refused": counts[1]}
+                for answer_type, counts in sorted(refused_by_type.items())
+            },
+        },
         "list_micro_f1": round(percent(list_micro_f1), 2),
         "list_micro_counts": {
             "true_positives": list_counts[0],
@@ -229,7 +291,7 @@ def main() -> None:
         encoding="utf-8",
     )
     print(f"Evaluation report: {evaluation_output}")
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

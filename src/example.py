@@ -3,6 +3,7 @@ import json
 import os
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -11,7 +12,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field
 
-from retrieve import Retriever, create_retriever
+from retrieve import Expander, Retriever, create_expander, create_retriever
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 HERB_DIR = ROOT_DIR / "data" / "herb"
@@ -58,9 +59,65 @@ class GeneratedAnswer(BaseModel):
     evidence_ids: list[str] = Field(description="IDs of records that directly support the answer.")
 
 
+class ConditionCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    condition: str = Field(description="One condition that the question imposes.")
+    supported: bool = Field(
+        description="True only if a retrieved record explicitly matches this exact condition."
+    )
+    evidence_id: str = Field(
+        description="ID of the record that matches the condition; empty when unsupported."
+    )
+
+
+class CheckedAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    conditions: list[ConditionCheck] = Field(
+        description="Every condition the question imposes, each checked against the records."
+    )
+    answerable: bool = Field(description="True only if every condition is supported.")
+    values: list[str] = Field(
+        description=(
+            'Structured answer values; use ["unanswerable"] when answerable=false, '
+            "and leave empty for answerable content answers."
+        )
+    )
+    answer: str = Field(description="Prose answer; empty for structured answers.")
+    evidence_ids: list[str] = Field(description="IDs of records that directly support the answer.")
+
+
+@dataclass(frozen=True)
+class ExperimentOptions:
+    clear_evidence_on_refusal: bool = False
+    expand_evidence: bool = False
+    check_conditions: bool = False
+
+
 SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
 If the evidence does not support an answer, set answerable=false, values=["unanswerable"],
 and leave answer empty.
+
+For person, company, PR, and URL questions, put the answer items in values and leave answer empty.
+For content questions, put the response in answer and leave values empty.
+Only include IDs shown in [Evidence ID: ...] headers in evidence_ids.
+"""
+
+CHECKED_SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
+
+First list every condition the question imposes, then verify each one against the records:
+- Conditions include the subject or role, the document or artifact type, the product, the company
+  or customer, the time frame or release, and any status or qualifier (for example a PR state, or
+  a superlative such as "most" or "maximum").
+- A condition is supported only when a retrieved record explicitly matches that exact condition.
+  Information about a different role, document type, product, company, or time frame does not
+  support it, even when the topic is similar.
+- For each condition set supported and give the Evidence ID of the matching record; leave the ID
+  empty when the condition is unsupported.
+
+Set answerable=true only if every condition is supported. If any condition is unsupported, set
+answerable=false, values=["unanswerable"], and leave answer empty.
 
 For person, company, PR, and URL questions, put the answer items in values and leave answer empty.
 For content questions, put the response in answer and leave values empty.
@@ -101,7 +158,13 @@ def clean_values(values: Iterable[str], answer_type: str) -> list[str]:
     return cleaned
 
 
-def create_structured_client(model: str) -> Any:
+def conditions_supported(conditions: list[ConditionCheck], retrieved_ids: set[str]) -> bool:
+    return all(
+        condition.supported and condition.evidence_id in retrieved_ids for condition in conditions
+    )
+
+
+def create_structured_client(model: str, schema: type[BaseModel] = GeneratedAnswer) -> Any:
     load_dotenv(ROOT_DIR / ".env")
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
@@ -119,7 +182,7 @@ def create_structured_client(model: str) -> Any:
         request_timeout=180,
     )
     return client.with_structured_output(
-        GeneratedAnswer,
+        schema,
         method="json_schema",
         strict=True,
     )
@@ -135,10 +198,16 @@ def retrieve_state(state: GraphState, retriever: Retriever) -> GraphState:
     }
 
 
-def answer_state(state: GraphState, structured_client: Any) -> GraphState:
-    response: GeneratedAnswer = structured_client.invoke(
+def answer_state(
+    state: GraphState,
+    structured_client: Any,
+    expander: Expander | None = None,
+    options: ExperimentOptions = ExperimentOptions(),
+) -> GraphState:
+    system_prompt = CHECKED_SYSTEM_PROMPT if options.check_conditions else SYSTEM_PROMPT
+    response: GeneratedAnswer | CheckedAnswer = structured_client.invoke(
         [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": (
@@ -151,7 +220,10 @@ def answer_state(state: GraphState, structured_client: Any) -> GraphState:
         ]
     )
 
+    retrieved_ids = set(state["retrieved_ids"])
     answerable = response.answerable
+    if options.check_conditions:
+        answerable = answerable and conditions_supported(response.conditions, retrieved_ids)
     values = clean_values(response.values, state["answer_type"]) if answerable else []
     answer = response.answer.strip() if answerable else ""
     if state["answer_type"] != "content":
@@ -163,12 +235,15 @@ def answer_state(state: GraphState, structured_client: Any) -> GraphState:
         values = [UNANSWERABLE_VALUE]
         answer = ""
 
-    retrieved_ids = set(state["retrieved_ids"])
     evidence_ids = list(
         dict.fromkeys(
             evidence_id for evidence_id in response.evidence_ids if evidence_id in retrieved_ids
         )
     )
+    if answerable and options.expand_evidence:
+        evidence_ids = expander(state["product"], state["retrieved_ids"])
+    elif not answerable and options.clear_evidence_on_refusal:
+        evidence_ids = []
     return {
         "predicted_answerable": answerable,
         "predicted_values": values,
@@ -179,15 +254,23 @@ def answer_state(state: GraphState, structured_client: Any) -> GraphState:
 
 def build_graph(
     model: str = DEFAULT_MODEL,
+    options: ExperimentOptions = ExperimentOptions(),
 ) -> Any:
     retriever = create_retriever(
         data_dir=DATA_DIR,
     )
-    structured_client = create_structured_client(model)
+    expander = create_expander(data_dir=DATA_DIR)
+    structured_client = create_structured_client(
+        model,
+        CheckedAnswer if options.check_conditions else GeneratedAnswer,
+    )
 
     graph = StateGraph(GraphState)
     graph.add_node("retrieve", lambda state: retrieve_state(state, retriever))
-    graph.add_node("answer", lambda state: answer_state(state, structured_client))
+    graph.add_node(
+        "answer",
+        lambda state: answer_state(state, structured_client, expander, options),
+    )
     graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "answer")
     graph.add_edge("answer", END)
@@ -250,6 +333,22 @@ def parse_args() -> argparse.Namespace:
         default=os.getenv("OPENAI_MODEL", DEFAULT_MODEL),
     )
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--clear-evidence-on-refusal",
+        action="store_true",
+        help="Submit no evidence when the answer is refused.",
+    )
+    parser.add_argument(
+        "--expand-evidence",
+        action="store_true",
+        help="Submit the whole channel-day conversation of every retrieved record as evidence.",
+    )
+    parser.add_argument(
+        "--check-conditions",
+        action="store_true",
+        help="Make the model verify every condition of the question before answering.",
+    )
     return parser.parse_args()
 
 
@@ -260,11 +359,16 @@ def main() -> None:
         dataset = dataset[: args.limit]
     graph = build_graph(
         model=args.model,
+        options=ExperimentOptions(
+            clear_evidence_on_refusal=args.clear_evidence_on_refusal,
+            expand_evidence=args.expand_evidence,
+            check_conditions=args.check_conditions,
+        ),
     )
     inference(
         graph,
         dataset,
-        OUTPUT_PATHS[args.split],
+        args.output or OUTPUT_PATHS[args.split],
     )
 
 

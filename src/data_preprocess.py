@@ -12,12 +12,18 @@ PREPROCESSED_DIR = ROOT_DIR / "data" / "herb" / "preprocessed"
 Artifact = dict[str, str]
 
 
-def make_artifact(source: str, item: dict[str, Any], text: str) -> Artifact:
+def make_artifact(
+    source: str,
+    item: dict[str, Any],
+    text: str,
+    group: str | None = None,
+) -> Artifact:
     evidence_id = str(item.get("id", "")).strip()
     return {
         "key": f"{source}:{evidence_id}",
         "evidence_id": evidence_id,
         "source": source,
+        "group": group or f"{source}:{evidence_id}",
         "text": text,
     }
 
@@ -45,7 +51,9 @@ def preprocess_slack(item: dict[str, Any]) -> Artifact:
     if replies:
         lines.extend(("Thread replies:", json.dumps(replies, ensure_ascii=False)))
 
-    return make_artifact("slack", item, "\n".join(lines))
+    # Gold evidence comes in whole channel-day conversations; the id prefix is the date.
+    conversation = f"slack:{channel.get('channelID', '')}:{str(item.get('id', '')).split('-')[0]}"
+    return make_artifact("slack", item, "\n".join(lines), group=conversation)
 
 
 def preprocess_document(item: dict[str, Any]) -> Artifact:

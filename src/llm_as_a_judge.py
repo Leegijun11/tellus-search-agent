@@ -109,17 +109,22 @@ class ContentJudge:
         )
 
 
+def is_content_row(row: dict) -> bool:
+    """Content rows are identified by `type`; their reference may be a string or a list."""
+    return row["type"] == "content"
+
+
 def judge_content_answers(
     dataset: list[dict],
     predictions_by_id: dict[str, dict],
     content_judge: ContentJudgeProtocol,
     workers: int = 1,
 ) -> dict[str, ContentJudgement]:
-    """Judge every string-ground-truth row that has a prediction."""
+    """Judge every content row that has a prediction."""
     content_rows = [
         row
         for row in dataset
-        if isinstance(row["ground_truth"], str)
+        if is_content_row(row)
         and row["id"] in predictions_by_id
     ]
 

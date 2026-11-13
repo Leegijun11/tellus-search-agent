@@ -27,6 +27,7 @@ BM25Index = tuple[
 ]
 SearchResult = tuple[float, Artifact]
 Retriever = Callable[[str, str], tuple[str, list[str]]]
+Expander = Callable[[str, list[str]], list[str]]
 
 
 def build_bm25_index(artifacts: list[Artifact]) -> BM25Index:
@@ -125,3 +126,32 @@ def create_retriever(
         return retrieve_bm25(index_cache[product], question)
 
     return retrieve_product
+
+
+def create_expander(
+    data_dir: Path = PREPROCESSED_DIR,
+) -> Expander:
+    """Expand evidence IDs to every record in the same group (e.g. Slack channel-day)."""
+    group_cache: dict[str, tuple[dict[str, str], dict[str, list[str]]]] = {}
+
+    def expand_product(product: str, evidence_ids: list[str]) -> list[str]:
+        if product not in group_cache:
+            artifacts = load_preprocessed_artifacts(
+                product,
+                data_dir=data_dir,
+            )
+            group_of: dict[str, str] = {}
+            members: dict[str, list[str]] = {}
+            for artifact in artifacts:
+                group = artifact.get("group", artifact["key"])
+                group_of[artifact["evidence_id"]] = group
+                members.setdefault(group, []).append(artifact["evidence_id"])
+            group_cache[product] = (group_of, members)
+
+        group_of, members = group_cache[product]
+        expanded: list[str] = []
+        for evidence_id in evidence_ids:
+            expanded.extend(members.get(group_of.get(evidence_id, ""), [evidence_id]))
+        return list(dict.fromkeys(expanded))
+
+    return expand_product

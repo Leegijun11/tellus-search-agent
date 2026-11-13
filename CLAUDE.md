@@ -9,7 +9,7 @@ Tellus "AI Research Engineer - Agents & Workflows" take-home (HERB-based enterpr
 - Deadline: 2026-11-17 16:00 (started 2026-11-10 16:00, no extension). After the deadline, invite GitHub user `ssunbell` as Collaborator on this private repo.
 - `README.md` is a required deliverable: a report written as hypothesis -> experiment -> result -> analysis showing how performance was improved. It is currently just a title; keep experiment notes as work proceeds.
 - The user designs the experiments themselves and wants to understand the flow. Do not start implementing or changing `src/` until they say to begin. Answer in Korean.
-- `src/` is the organizer's provided baseline; the only change so far is swapping the Azure client for `ChatOpenAI`. It is intentionally shallow (single BM25 retrieval, top-10, no multi-step reasoning).
+- `src/` is the organizer's provided baseline plus our changes (Azure client swapped for `ChatOpenAI`, a server-aligned local scorer, and the experiment switches described under Commands). The retrieval/agent core is still intentionally shallow (single BM25 retrieval, top-10, no multi-step reasoning).
 
 ## Commands
 
@@ -18,8 +18,10 @@ No tests or linter exist. Setup: `python -m venv .venv`, then `.venv/Scripts/pyt
 ```
 python src/data_preprocess.py [Product ...]          # targets/*.json -> data/herb/preprocessed/<Product>.jsonl (must run before retrieval)
 python src/example.py --split development            # baseline agent -> data/herb/results/<split>.jsonl
-python src/evaluate.py --split development [--limit N] [--predictions PATH]   # report -> results/<split>_evaluation.json
+python src/evaluate.py --split development [--limit N] [--predictions PATH] [--evaluation-output PATH]   # report -> results/<split>_evaluation.json
 ```
+
+`example.py` also takes `--limit N`, `--output PATH`, and experiment switches `--clear-evidence-on-refusal` (no evidence when refused), `--expand-evidence` (submit the whole channel-day Slack conversation of every retrieved record as evidence when answering), `--check-conditions` (per-condition verification prompt/schema). All default to off, which reproduces the baseline behavior. Preprocessed artifacts carry a `group` key (Slack channel-day) used by the expansion; rerun `data_preprocess.py` if it is missing. `example.py` has no challenge (202-question) mode yet.
 
 `.env` (git-ignored) must define `OPENAI_API_KEY` (a personal key; the organizers provided no Azure key). The baseline's Azure client was replaced with `ChatOpenAI` in `example.py` (`create_structured_client`) and `llm_as_a_judge.py` (`ContentJudge`); the default model is `gpt-5.6-luna`, overridable via `OPENAI_MODEL` (agent) and `OPENAI_JUDGE_MODEL` (judge). The sampling params (`temperature=0`, `seed=42`, penalties) were kept from the baseline and have not been tested against the real API, so a model that rejects them will need those removed. `evaluate.py` raises if any ground-truth row is content-type and no judge is given, so validation cannot be fully scored locally without a working judge. A judge only needs `model` and `judge(question, reference, candidate)` (`ContentJudgeProtocol`).
 
@@ -54,10 +56,12 @@ Leaderboard primary sort is F1 (Answer). Public (101) is visible during the cont
 
 ## Gotchas
 
-- Local scoring differs from the server: `evaluate.py` has no Evidence F1 at all; `em_f1_score.py` does no normalization (the server lowercases and strips punctuation); `evaluate.py` decides "content" by `ground_truth` being a string, but 4 of the 17 validation content rows have a list of long sentences as ground truth, so locally they are scored as value-F1 (near 0) instead of by the judge. Judge scale/prompt also differ from the server (local 0.0-1.0).
-- Baseline `answer_state` does not clear `evidence_ids` when the answer becomes unanswerable, which likely costs Evidence F1 on unanswerable rows.
+- The local scorer was aligned with the server rules (value normalization, Evidence F1, content decided by `type`, abstention counts), so absolute numbers differ from the original baseline's own scorer; the baseline was re-scored (exp01). The judge scale/prompt still differ from the server (local 0.0-1.0) and the server's exact normalization is only known from the brief.
+- LLM output is not deterministic even with `temperature=0, seed=42`: re-running the same prompt changed refusal counts by 2-3 questions (Answer F1 moved ~2 points). Only large effects are trustworthy from a single run.
+- Experiment results (git-ignored under `data/herb/results/`): exp01 baseline re-scored (Answer F1 27.16 / Evidence F1 1.52 / Judge 30.41); exp02 `--clear-evidence-on-refusal` (no real change, 24.9 / 1.68 / 35.29); exp03 + `--expand-evidence` (24.0 / 15.71 / 35.82); exp04 + `--check-conditions` (33.33 / 4.14 / 10.0, refuses 56/63 answerable questions, i.e. about the "refuse everything" level of ~32.5). Offline, on exp03 predictions, submitting the expanded evidence even when refusing gives Evidence F1 22.13, and perfect abstention would give 29.25.
 - The baseline discards person answers when the LLM returns a name instead of an `eid_...` (value list becomes empty -> unanswerable). Meeting transcripts contain only names in the body but a `Participants:` line of `eid_...` IDs; Slack authors and PR users are already `eid_...`.
 - The challenge ID string contains `answerable`/`unanswerable`, and the template carries a pre-filled `inferred_type`. The brief says question type is not given in the challenge file, so do not use either signal to drive predictions.
 - Do not use the `team` / `customers` fields to answer questions (explicitly prohibited by the brief).
+- Known data limitation (decided 2026-11-13): company-name answers (e.g. `InnovateAI`) appear nowhere in the six corpus files, which only contain `Customer ID: CUST-xxxx`; no CUST->name table is provided (re-checked the re-downloaded zips: identical). The mapping could not be reconstructed from the 12 validation company questions either. Decision: do not guess names or use validation labels as a prior; give `predicted_answerable=false` for the value side of company questions, still find evidence normally, and record this as a limitation in the README. Company-keyword questions are 16/101 in validation and 29/202 in challenge (keyword count, some are unanswerable).
 - Avoid overfitting to Public: validation is the development set, and Public/private type mixes differ.
 - The enclosing `C:\Users\lem11\Desktop` is a different git repo with personal files. This repo's root is `Tellus/`; never `git add` outside it. Remote: `https://github.com/Leegijun11/tellus-search-agent.git` (`main`).
