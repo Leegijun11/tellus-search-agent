@@ -124,6 +124,19 @@ class PRFilter(BaseModel):
     )
 
 
+class PRScore(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_id: str = Field(description="Evidence ID of a candidate PR, exactly as given.")
+    score: int = Field(description="Topic relevance from 0 (unrelated) to 10 (clearly on topic).")
+
+
+class PRScores(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scores: list[PRScore] = Field(description="One score for every candidate PR.")
+
+
 @dataclass(frozen=True)
 class ExperimentOptions:
     clear_evidence_on_refusal: bool = False
@@ -134,6 +147,9 @@ class ExperimentOptions:
     person_docs: bool = False
     pr_status_filter: bool = False
     pr_search_evidence: bool = False
+    pr_score_select: bool = False
+    pr_score_threshold: int = 7
+    pr_score_max: int = 5
 
 
 SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
@@ -161,6 +177,14 @@ on them. Ignore the topic; look only at status.
 The conditions describe each PR's current status. A PR that "needs to be" merged or closed has not
 reached that state yet, so it is still open (and not merged). Use any for anything the question
 does not state.
+"""
+
+PR_SCORE_PROMPT = """You are given a question about pull requests (PRs) and candidate PR records that
+already satisfy the question's status conditions. Score every candidate from 0 to 10 for how well
+it matches the topic of the question: 10 means clearly about the topic, 0 means unrelated.
+Judge topical relevance only. The topic may be described in different words than the PR title, so
+read the title and the summary. Return one score for every candidate, using its Evidence ID exactly
+as given.
 """
 
 PERSON_PROMPT = """
@@ -304,12 +328,68 @@ def retrieve_state(
     return result
 
 
+def candidate_urls(context: str) -> dict[str, str]:
+    """Map each candidate PR's Evidence ID to its URL, from the formatted context."""
+    urls: dict[str, str] = {}
+    for block in context.split("\n\n---\n\n"):
+        evidence_id = re.match(r"\[Evidence ID: (\S+) \|", block)
+        url = re.search(r"^URL: (\S+)$", block, flags=re.MULTILINE)
+        if evidence_id and url:
+            urls[evidence_id.group(1)] = url.group(1)
+    return urls
+
+
+def pr_scored_answer(
+    state: GraphState,
+    score_client: Any,
+    expander: Expander | None,
+    options: ExperimentOptions,
+) -> GraphState:
+    """Answer a PR question by scoring every candidate and keeping those above a threshold."""
+    response: PRScores = score_client.invoke(
+        [
+            {"role": "system", "content": PR_SCORE_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    f"Question: {state['question']}\n\nCandidate PRs:\n{state['context']}"
+                ),
+            },
+        ]
+    )
+    urls = candidate_urls(state["context"])
+    scores = {item.evidence_id: item.score for item in response.scores if item.evidence_id in urls}
+    ranked = sorted(scores, key=lambda evidence_id: -scores[evidence_id])
+    selected = [e for e in ranked if scores[e] >= options.pr_score_threshold][
+        : options.pr_score_max
+    ]
+    answerable = bool(selected)
+
+    evidence_ids: list[str] = []
+    if answerable:
+        seed_ids = state.get("evidence_seed_ids")
+        if options.expand_evidence and seed_ids:
+            evidence_ids = list(dict.fromkeys(expander(state["product"], seed_ids) + selected))
+        else:
+            evidence_ids = selected
+    return {
+        "predicted_answerable": answerable,
+        "predicted_values": [urls[e] for e in selected] if answerable else [UNANSWERABLE_VALUE],
+        "predicted_answer": "",
+        "evidence_ids": evidence_ids,
+        "raw_response": {"scores": scores},
+    }
+
+
 def answer_state(
     state: GraphState,
     structured_client: Any,
     expander: Expander | None = None,
     options: ExperimentOptions = ExperimentOptions(),
+    pr_score_client: Any = None,
 ) -> GraphState:
+    if options.pr_score_select and state["answer_type"] == "pr":
+        return pr_scored_answer(state, pr_score_client, expander, options)
     system_prompt = CHECKED_SYSTEM_PROMPT if options.check_conditions else SYSTEM_PROMPT
     if options.route_pr and state["answer_type"] == "pr":
         system_prompt += PR_PROMPT
@@ -400,6 +480,11 @@ def build_graph(
         if options.route_pr and options.pr_status_filter
         else None
     )
+    pr_score_client = (
+        create_structured_client(model, PRScores)
+        if options.route_pr and options.pr_score_select
+        else None
+    )
     expander = create_expander(data_dir=DATA_DIR)
     structured_client = create_structured_client(
         model,
@@ -413,7 +498,7 @@ def build_graph(
     )
     graph.add_node(
         "answer",
-        lambda state: answer_state(state, structured_client, expander, options),
+        lambda state: answer_state(state, structured_client, expander, options, pr_score_client),
     )
     graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "answer")
@@ -528,6 +613,14 @@ def parse_args() -> argparse.Namespace:
         help="With --route-pr: take evidence from the regular search (plus cited PRs), not PRs only.",
     )
     parser.add_argument(
+        "--pr-score-select",
+        action="store_true",
+        help="With --route-pr: the model scores every candidate PR by topic; code keeps those "
+        "at or above --pr-score-threshold (at most --pr-score-max) as the answer.",
+    )
+    parser.add_argument("--pr-score-threshold", type=int, default=7)
+    parser.add_argument("--pr-score-max", type=int, default=5)
+    parser.add_argument(
         "--person-docs",
         action="store_true",
         help="Person questions: add the document table and PR records, with a role prompt.",
@@ -556,6 +649,9 @@ def main() -> None:
             person_docs=args.person_docs,
             pr_status_filter=args.pr_status_filter,
             pr_search_evidence=args.pr_search_evidence,
+            pr_score_select=args.pr_score_select,
+            pr_score_threshold=args.pr_score_threshold,
+            pr_score_max=args.pr_score_max,
         ),
     )
     inference(
