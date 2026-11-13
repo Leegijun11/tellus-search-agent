@@ -12,7 +12,13 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field
 
-from retrieve import Expander, Retriever, create_expander, create_retriever
+from retrieve import (
+    Expander,
+    TypedRetriever,
+    create_expander,
+    create_retriever,
+    create_typed_retriever,
+)
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 HERB_DIR = ROOT_DIR / "data" / "herb"
@@ -107,6 +113,8 @@ class ExperimentOptions:
     expand_evidence: bool = False
     check_conditions: bool = False
     condition_rule: str = "target"
+    route_pr: bool = False
+    person_docs: bool = False
 
 
 SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
@@ -116,6 +124,20 @@ and leave answer empty.
 For person, company, PR, and URL questions, put the answer items in values and leave answer empty.
 For content questions, put the response in answer and leave values empty.
 Only include IDs shown in [Evidence ID: ...] headers in evidence_ids.
+"""
+
+PR_PROMPT = """
+The retrieved records for this question are pull requests. Use each PR's State, Merged,
+Mergeable and Reviews fields to check any status condition in the question (for example approved,
+merged, or still open), and its title and summary to check the topic. Put the URL of every PR that
+matches both the topic and the status conditions in values.
+"""
+
+PERSON_PROMPT = """
+A table of the product's documents (type and author) is included before the records. A document is
+written by the people who own that kind of work, so when the question asks for people in a role,
+the authors of the matching document types are strong candidates. Otherwise use the authors of the
+matching PRs and Slack messages. Answer with employee IDs (eid_...), never names.
 """
 
 CHECKED_SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
@@ -224,9 +246,9 @@ def create_structured_client(model: str, schema: type[BaseModel] = GeneratedAnsw
     )
 
 
-def retrieve_state(state: GraphState, retriever: Retriever) -> GraphState:
+def retrieve_state(state: GraphState, retriever: TypedRetriever) -> GraphState:
     answer_type = infer_answer_type(state["question"])
-    context, evidence_ids = retriever(state["product"], state["question"])
+    context, evidence_ids = retriever(state["product"], state["question"], answer_type)
     return {
         "answer_type": answer_type,
         "context": context,
@@ -241,6 +263,10 @@ def answer_state(
     options: ExperimentOptions = ExperimentOptions(),
 ) -> GraphState:
     system_prompt = CHECKED_SYSTEM_PROMPT if options.check_conditions else SYSTEM_PROMPT
+    if options.route_pr and state["answer_type"] == "pr":
+        system_prompt += PR_PROMPT
+    if options.person_docs and state["answer_type"] == "person":
+        system_prompt += PERSON_PROMPT
     response: GeneratedAnswer | CheckedAnswer = structured_client.invoke(
         [
             {"role": "system", "content": system_prompt},
@@ -294,9 +320,20 @@ def build_graph(
     model: str = DEFAULT_MODEL,
     options: ExperimentOptions = ExperimentOptions(),
 ) -> Any:
-    retriever = create_retriever(
-        data_dir=DATA_DIR,
-    )
+    if options.route_pr or options.person_docs:
+        retriever = create_typed_retriever(
+            data_dir=DATA_DIR,
+            route_pr=options.route_pr,
+            person_docs=options.person_docs,
+        )
+    else:
+        base_retriever = create_retriever(
+            data_dir=DATA_DIR,
+        )
+
+        def retriever(product: str, question: str, answer_type: str) -> tuple[str, list[str]]:
+            return base_retriever(product, question)
+
     expander = create_expander(data_dir=DATA_DIR)
     structured_client = create_structured_client(
         model,
@@ -403,6 +440,16 @@ def parse_args() -> argparse.Namespace:
         "model: the model's own judgement; target_or_model: either.",
     )
     parser.add_argument(
+        "--route-pr",
+        action="store_true",
+        help="PR questions: search PR records only (top 50) with a PR-specific prompt.",
+    )
+    parser.add_argument(
+        "--person-docs",
+        action="store_true",
+        help="Person questions: add the document table and PR records, with a role prompt.",
+    )
+    parser.add_argument(
         "--trace",
         type=Path,
         help="Write the model's raw structured responses (for offline decision-rule replay).",
@@ -422,6 +469,8 @@ def main() -> None:
             expand_evidence=args.expand_evidence,
             check_conditions=args.check_conditions,
             condition_rule=args.condition_rule,
+            route_pr=args.route_pr,
+            person_docs=args.person_docs,
         ),
     )
     inference(

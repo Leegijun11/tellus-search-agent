@@ -27,6 +27,7 @@ BM25Index = tuple[
 ]
 SearchResult = tuple[float, Artifact]
 Retriever = Callable[[str, str], tuple[str, list[str]]]
+TypedRetriever = Callable[[str, str, str], tuple[str, list[str]]]
 Expander = Callable[[str, list[str]], list[str]]
 
 
@@ -55,6 +56,7 @@ def build_bm25_index(artifacts: list[Artifact]) -> BM25Index:
 def search_bm25(
     index: BM25Index,
     query: str,
+    top_k: int | None = None,
 ) -> list[SearchResult]:
     query_terms = set(TOKEN_PATTERN.findall(query.lower()))
     if not query_terms:
@@ -88,7 +90,7 @@ def search_bm25(
             scored.append((score, artifact))
 
     scored.sort(key=lambda result: (-result[0], result[1]["key"]))
-    return scored[:TOP_K]
+    return scored[: TOP_K if top_k is None else top_k]
 
 
 def format_retrieved_context(results: list[SearchResult]) -> tuple[str, list[str]]:
@@ -106,8 +108,9 @@ def format_retrieved_context(results: list[SearchResult]) -> tuple[str, list[str
 def retrieve_bm25(
     index: BM25Index,
     question: str,
+    top_k: int | None = None,
 ) -> tuple[str, list[str]]:
-    results = search_bm25(index, question)
+    results = search_bm25(index, question, top_k=top_k)
     return format_retrieved_context(results)
 
 
@@ -126,6 +129,66 @@ def create_retriever(
         return retrieve_bm25(index_cache[product], question)
 
     return retrieve_product
+
+
+PR_TOP_K = 50
+PERSON_PR_TOP_K = 20
+
+
+def document_table(documents: list[Artifact]) -> tuple[str, list[str]]:
+    """List every document of a product with its type and author, for role lookups."""
+    lines = ["[Documents of this product: Evidence ID | type | author | date]"]
+    for document in documents:
+        fields = dict(
+            re.findall(r"^(Type|Date|Author): (.*)$", document["text"], flags=re.MULTILINE)
+        )
+        lines.append(
+            f"- {document['evidence_id']} | {fields.get('Type', '')} | "
+            f"{fields.get('Author', '')} | {fields.get('Date', '')}"
+        )
+    return "\n".join(lines), [document["evidence_id"] for document in documents]
+
+
+def create_typed_retriever(
+    data_dir: Path = PREPROCESSED_DIR,
+    route_pr: bool = False,
+    person_docs: bool = False,
+) -> TypedRetriever:
+    """Retrieve per answer type: PR questions search PR records only; person questions
+    also get the product's document table and PR records."""
+    cache: dict[str, tuple[BM25Index, BM25Index, tuple[str, list[str]]]] = {}
+
+    def retrieve_typed(product: str, question: str, answer_type: str) -> tuple[str, list[str]]:
+        if product not in cache:
+            artifacts = load_preprocessed_artifacts(
+                product,
+                data_dir=data_dir,
+            )
+            cache[product] = (
+                build_bm25_index(artifacts),
+                build_bm25_index([a for a in artifacts if a["source"] == "prs"]),
+                document_table([a for a in artifacts if a["source"] == "documents"]),
+            )
+        index, pr_index, table = cache[product]
+
+        if route_pr and answer_type == "pr":
+            return retrieve_bm25(pr_index, question, top_k=PR_TOP_K)
+        if person_docs and answer_type == "person":
+            merged = {
+                artifact["evidence_id"]: (score, artifact)
+                for score, artifact in (
+                    search_bm25(index, question) + search_bm25(pr_index, question, PERSON_PR_TOP_K)
+                )
+            }
+            context, evidence_ids = format_retrieved_context(list(merged.values()))
+            table_text, document_ids = table
+            return (
+                f"{table_text}\n\n---\n\n{context}",
+                list(dict.fromkeys(document_ids + evidence_ids)),
+            )
+        return retrieve_bm25(index, question)
+
+    return retrieve_typed
 
 
 def create_expander(
