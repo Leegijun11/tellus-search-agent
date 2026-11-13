@@ -5,7 +5,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
@@ -40,6 +40,7 @@ GraphState = TypedDict(
         "predicted_values": list[str],
         "predicted_answer": str,
         "evidence_ids": list[str],
+        "raw_response": dict[str, Any],
     },
     total=False,
 )
@@ -63,6 +64,13 @@ class ConditionCheck(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     condition: str = Field(description="One condition that the question imposes.")
+    kind: Literal["target", "qualifier"] = Field(
+        description=(
+            "target: identifies what the question is about (the person or role, company or "
+            "customer, document or artifact type, or product). qualifier: any other restriction "
+            "(time frame, status, count, superlative)."
+        )
+    )
     supported: bool = Field(
         description="True only if a retrieved record explicitly matches this exact condition."
     )
@@ -77,14 +85,16 @@ class CheckedAnswer(BaseModel):
     conditions: list[ConditionCheck] = Field(
         description="Every condition the question imposes, each checked against the records."
     )
-    answerable: bool = Field(description="True only if every condition is supported.")
+    answerable: bool = Field(
+        description="Your overall judgement of whether the records answer the question."
+    )
     values: list[str] = Field(
         description=(
-            'Structured answer values; use ["unanswerable"] when answerable=false, '
-            "and leave empty for answerable content answers."
+            "Best candidate answer values from the records, even if a condition is unsupported; "
+            "empty only if no record is relevant or for content answers."
         )
     )
-    answer: str = Field(description="Prose answer; empty for structured answers.")
+    answer: str = Field(description="Best candidate prose answer; empty for structured answers.")
     evidence_ids: list[str] = Field(description="IDs of records that directly support the answer.")
 
 
@@ -93,6 +103,7 @@ class ExperimentOptions:
     clear_evidence_on_refusal: bool = False
     expand_evidence: bool = False
     check_conditions: bool = False
+    condition_rule: str = "target"
 
 
 SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
@@ -106,18 +117,21 @@ Only include IDs shown in [Evidence ID: ...] headers in evidence_ids.
 
 CHECKED_SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
 
-First list every condition the question imposes, then verify each one against the records:
-- Conditions include the subject or role, the document or artifact type, the product, the company
-  or customer, the time frame or release, and any status or qualifier (for example a PR state, or
-  a superlative such as "most" or "maximum").
-- A condition is supported only when a retrieved record explicitly matches that exact condition.
-  Information about a different role, document type, product, company, or time frame does not
-  support it, even when the topic is similar.
-- For each condition set supported and give the Evidence ID of the matching record; leave the ID
-  empty when the condition is unsupported.
+First list every condition the question imposes and verify each one against the records. Label
+each condition with its kind:
+- target: identifies what the question is about, i.e. the person or role, the company or customer,
+  the document or artifact type, or the product the answer must come from.
+- qualifier: any other restriction, such as a time frame or release, a status, a count, or a
+  superlative like "most" or "maximum".
 
-Set answerable=true only if every condition is supported. If any condition is unsupported, set
-answerable=false, values=["unanswerable"], and leave answer empty.
+A condition is supported only when a retrieved record explicitly matches that exact condition.
+Information about a different role, document type, product, company, or time frame does not
+support it, even when the topic is similar. For each condition give the Evidence ID of the
+matching record; leave the ID empty when the condition is unsupported.
+
+Then give your best candidate answer from the records in values or answer, even if some condition
+is unsupported (leave them empty only when no retrieved record is relevant), and set answerable
+to your overall judgement of whether the records answer the question.
 
 For person, company, PR, and URL questions, put the answer items in values and leave answer empty.
 For content questions, put the response in answer and leave values empty.
@@ -158,10 +172,24 @@ def clean_values(values: Iterable[str], answer_type: str) -> list[str]:
     return cleaned
 
 
-def conditions_supported(conditions: list[ConditionCheck], retrieved_ids: set[str]) -> bool:
-    return all(
-        condition.supported and condition.evidence_id in retrieved_ids for condition in conditions
-    )
+CONDITION_RULES = ("all", "target", "model", "target_or_model")
+
+
+def answerable_by_rule(response: CheckedAnswer, retrieved_ids: set[str], rule: str) -> bool:
+    """Decide in code whether to answer, from the model's condition checks and judgement."""
+    unsupported = [
+        condition
+        for condition in response.conditions
+        if not (condition.supported and condition.evidence_id in retrieved_ids)
+    ]
+    target_unsupported = any(condition.kind == "target" for condition in unsupported)
+    if rule == "all":
+        return not unsupported
+    if rule == "target":
+        return not target_unsupported
+    if rule == "model":
+        return response.answerable
+    return response.answerable and not target_unsupported
 
 
 def create_structured_client(model: str, schema: type[BaseModel] = GeneratedAnswer) -> Any:
@@ -221,9 +249,10 @@ def answer_state(
     )
 
     retrieved_ids = set(state["retrieved_ids"])
-    answerable = response.answerable
     if options.check_conditions:
-        answerable = answerable and conditions_supported(response.conditions, retrieved_ids)
+        answerable = answerable_by_rule(response, retrieved_ids, options.condition_rule)
+    else:
+        answerable = response.answerable
     values = clean_values(response.values, state["answer_type"]) if answerable else []
     answer = response.answer.strip() if answerable else ""
     if state["answer_type"] != "content":
@@ -249,6 +278,7 @@ def answer_state(
         "predicted_values": values,
         "predicted_answer": answer,
         "evidence_ids": evidence_ids,
+        "raw_response": response.model_dump(),
     }
 
 
@@ -300,11 +330,13 @@ def inference(
     graph: Any,
     dataset: list[dict[str, Any]],
     output_path: Path,
+    trace_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     predictions: list[dict[str, Any]] = []
 
     with output_path.open("w", encoding="utf-8") as output_file:
+        trace_file = trace_path.open("w", encoding="utf-8") if trace_path else None
         for completed_count, dataset_row in enumerate(dataset, start=1):
             state = graph.invoke(
                 {
@@ -316,7 +348,13 @@ def inference(
             predictions.append(row)
             output_file.write(json.dumps(row, ensure_ascii=False) + "\n")
             output_file.flush()
+            if trace_file:
+                trace = {"id": row["id"], "raw_response": state["raw_response"]}
+                trace_file.write(json.dumps(trace, ensure_ascii=False) + "\n")
+                trace_file.flush()
             print(f"[{completed_count}/{len(dataset)}] {row['id']}", flush=True)
+        if trace_file:
+            trace_file.close()
 
     return predictions
 
@@ -349,6 +387,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Make the model verify every condition of the question before answering.",
     )
+    parser.add_argument(
+        "--condition-rule",
+        choices=CONDITION_RULES,
+        default="target",
+        help="all: refuse if any condition is unsupported; target: only target conditions; "
+        "model: the model's own judgement; target_or_model: either.",
+    )
+    parser.add_argument(
+        "--trace",
+        type=Path,
+        help="Write the model's raw structured responses (for offline decision-rule replay).",
+    )
     return parser.parse_args()
 
 
@@ -363,12 +413,14 @@ def main() -> None:
             clear_evidence_on_refusal=args.clear_evidence_on_refusal,
             expand_evidence=args.expand_evidence,
             check_conditions=args.check_conditions,
+            condition_rule=args.condition_rule,
         ),
     )
     inference(
         graph,
         dataset,
         args.output or OUTPUT_PATHS[args.split],
+        args.trace,
     )
 
 
