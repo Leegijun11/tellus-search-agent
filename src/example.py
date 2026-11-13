@@ -64,11 +64,14 @@ class ConditionCheck(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     condition: str = Field(description="One condition that the question imposes.")
-    kind: Literal["target", "qualifier"] = Field(
+    kind: Literal["target", "output", "qualifier"] = Field(
         description=(
-            "target: identifies what the question is about (the person or role, company or "
-            "customer, document or artifact type, or product). qualifier: any other restriction "
-            "(time frame, status, count, superlative)."
+            "target: where the answer must come from (the product, the document or artifact "
+            "type, a named company or customer, or the named role or party that made a "
+            "specific statement or report). output: what the answer should consist of (the "
+            "kind of items requested, such as employee IDs, links, or names), including any "
+            "description of the people or items being asked for. qualifier: any other "
+            "restriction (time frame, status, count, superlative)."
         )
     )
     supported: bool = Field(
@@ -119,8 +122,13 @@ CHECKED_SYSTEM_PROMPT = """Answer the question using only the retrieved evidence
 
 First list every condition the question imposes and verify each one against the records. Label
 each condition with its kind:
-- target: identifies what the question is about, i.e. the person or role, the company or customer,
-  the document or artifact type, or the product the answer must come from.
+- target: where the answer must come from, i.e. the product, the document or artifact type, a
+  named company or customer, or the named role or party that made a specific statement or report
+  (for example "feedback given by the Finance Lead" or "issues reported by Acme Corp").
+- output: what the answer should consist of, i.e. the kind of items requested (for example
+  employee IDs, links, or names), including any description of the people or items being asked
+  for (for example "engineers who fixed the bug" describes the people to return; it is not
+  something to verify, so label it output).
 - qualifier: any other restriction, such as a time frame or release, a status, a count, or a
   superlative like "most" or "maximum".
 
