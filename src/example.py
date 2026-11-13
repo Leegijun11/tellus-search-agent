@@ -17,6 +17,7 @@ from retrieve import (
     Retriever,
     TypedRetriever,
     create_expander,
+    create_author_lookup,
     create_retriever,
     create_typed_retriever,
 )
@@ -137,6 +138,36 @@ class PRScores(BaseModel):
     scores: list[PRScore] = Field(description="One score for every candidate PR.")
 
 
+class PersonCondition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    condition: str = Field(description="One condition that the question imposes.")
+    kind: Literal["scope", "description", "time", "count", "status"] = Field(
+        description=(
+            "scope: where the people come from (product, document type, named party). "
+            "description: how the requested people are described, such as a role. "
+            "time: a time frame or release. count: a superlative or number (most, maximum). "
+            "status: a state, property or reason of issues, bugs or PRs (reopened, fixed, "
+            "needing no fix)."
+        )
+    )
+    supported: bool = Field(description="True only if the records confirm this condition.")
+
+
+class PersonPick(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    conditions: list[PersonCondition] = Field(
+        description="Every condition the question imposes, each checked against the records."
+    )
+    selected_ids: list[str] = Field(
+        description=(
+            "Evidence IDs of the documents or PRs whose authors answer the question, exactly "
+            "as given; empty if no record answers it."
+        )
+    )
+
+
 @dataclass(frozen=True)
 class ExperimentOptions:
     clear_evidence_on_refusal: bool = False
@@ -151,6 +182,9 @@ class ExperimentOptions:
     pr_score_threshold: int = 7
     pr_score_max: int = 5
     pr_qualifier_check: bool = False
+    group_docs: bool = False
+    person_select: bool = False
+    person_max: int = 6
 
 
 SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
@@ -193,6 +227,38 @@ A table of the product's documents (type and author) is included before the reco
 written by the people who own that kind of work, so when the question asks for people in a role,
 the authors of the matching document types are strong candidates. Otherwise use the authors of the
 matching PRs and Slack messages. Answer with employee IDs (eid_...), never names.
+"""
+
+PERSON_GROUPED_PROMPT = """
+A table of the product's documents, grouped by document type, is included before the records (each
+line: Evidence ID, author, date). A document is written by the people who own that kind of work,
+so when the question asks for people in a role, choose the document type that matches that role and
+answer with the authors listed under it. Otherwise use the authors of the matching PRs and Slack
+messages. Answer with employee IDs (eid_...), never names.
+"""
+
+PERSON_SELECT_PROMPT = """The question asks for people (employee IDs). The records include a table of
+the product's documents (grouped by type, with author and date) and candidate records such as pull
+requests and Slack messages, each with an Evidence ID and an Author.
+
+The people to return are the authors of the records that answer the question. Choose those records
+and return their Evidence IDs exactly as given; never write employee IDs yourself.
+- For people described by a role, choose the documents of the type that role writes. When the
+  question is about the previous release, use the earlier documents and leave out the newest ones.
+- For people who worked on, fixed, or resolved something, choose the pull requests about that topic.
+- For a superlative (most, maximum), choose only the records of the one person who has the most
+  matching records.
+- Choose nothing if no record answers the question.
+
+Also list every condition the question imposes and label its kind:
+- scope: where the people come from (product, document type, named party)
+- description: how the requested people are described, such as a role; it cannot be verified, so
+  mark it supported
+- time: a time frame or release
+- count: a superlative or a number, such as most or maximum
+- status: a state, property, or reason of issues, bugs, or PRs (for example reopened, fixed,
+  needing no fix)
+Mark a condition supported only when the records confirm it.
 """
 
 CHECKED_SYSTEM_PROMPT = """Answer the question using only the retrieved evidence.
@@ -395,13 +461,79 @@ def pr_scored_answer(
     }
 
 
+def person_selected_answer(
+    state: GraphState,
+    pick_client: Any,
+    author_lookup: Any,
+    expander: Expander | None,
+    options: ExperimentOptions,
+) -> GraphState:
+    """Answer a person question: the model picks the records, code reads their authors.
+
+    A status condition (a property of issues or bugs) that the records cannot confirm means the
+    question has no answer; roles and time frames are not verified."""
+    response: PersonPick = pick_client.invoke(
+        [
+            {"role": "system", "content": PERSON_SELECT_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    f"Product: {state['product']}\n"
+                    f"Question: {state['question']}\n\n"
+                    f"Retrieved evidence:\n{state['context']}"
+                ),
+            },
+        ]
+    )
+    retrieved_ids = set(state["retrieved_ids"])
+    selected = [e for e in dict.fromkeys(response.selected_ids) if e in retrieved_ids]
+    authors = list(
+        dict.fromkeys(
+            author
+            for author in (author_lookup(state["product"], evidence_id) for evidence_id in selected)
+            if author
+        )
+    )
+    # The model sometimes names an author listed in the document table instead of a record ID;
+    # accept it when that employee ID really appears in the retrieved context.
+    context_eids = set(EMPLOYEE_PATTERN.findall(state["context"]))
+    named = [
+        e
+        for e in dict.fromkeys(response.selected_ids)
+        if EMPLOYEE_PATTERN.fullmatch(e) and e in context_eids
+    ]
+    authors = list(dict.fromkeys(authors + named))[: options.person_max]
+    status_unmet = any(c.kind == "status" and not c.supported for c in response.conditions)
+    answerable = bool(authors) and not status_unmet
+
+    evidence_ids: list[str] = []
+    if answerable:
+        if options.expand_evidence:
+            evidence_ids = list(
+                dict.fromkeys(expander(state["product"], state["retrieved_ids"]) + selected)
+            )
+        else:
+            evidence_ids = selected
+    return {
+        "predicted_answerable": answerable,
+        "predicted_values": authors if answerable else [UNANSWERABLE_VALUE],
+        "predicted_answer": "",
+        "evidence_ids": evidence_ids,
+        "raw_response": {**response.model_dump(), "authors": authors, "status_unmet": status_unmet},
+    }
+
+
 def answer_state(
     state: GraphState,
     structured_client: Any,
     expander: Expander | None = None,
     options: ExperimentOptions = ExperimentOptions(),
     pr_score_client: Any = None,
+    person_client: Any = None,
+    author_lookup: Any = None,
 ) -> GraphState:
+    if options.person_select and state["answer_type"] == "person":
+        return person_selected_answer(state, person_client, author_lookup, expander, options)
     scored = options.pr_score_select and state["answer_type"] == "pr"
     if scored and not options.pr_qualifier_check:
         return pr_scored_answer(state, pr_score_client, expander, options)
@@ -409,7 +541,7 @@ def answer_state(
     if options.route_pr and state["answer_type"] == "pr":
         system_prompt += PR_PROMPT
     if options.person_docs and state["answer_type"] == "person":
-        system_prompt += PERSON_PROMPT
+        system_prompt += PERSON_GROUPED_PROMPT if options.group_docs else PERSON_PROMPT
     response: GeneratedAnswer | CheckedAnswer = structured_client.invoke(
         [
             {"role": "system", "content": system_prompt},
@@ -482,6 +614,7 @@ def build_graph(
             data_dir=DATA_DIR,
             route_pr=options.route_pr,
             person_docs=options.person_docs,
+            group_docs=options.group_docs,
         )
     else:
         base_retriever = create_retriever(
@@ -509,6 +642,16 @@ def build_graph(
         if options.route_pr and options.pr_score_select
         else None
     )
+    person_client = (
+        create_structured_client(model, PersonPick)
+        if options.person_docs and options.person_select
+        else None
+    )
+    author_lookup = (
+        create_author_lookup(data_dir=DATA_DIR)
+        if options.person_docs and options.person_select
+        else None
+    )
     expander = create_expander(data_dir=DATA_DIR)
     structured_client = create_structured_client(
         model,
@@ -522,7 +665,15 @@ def build_graph(
     )
     graph.add_node(
         "answer",
-        lambda state: answer_state(state, structured_client, expander, options, pr_score_client),
+        lambda state: answer_state(
+            state,
+            structured_client,
+            expander,
+            options,
+            pr_score_client,
+            person_client,
+            author_lookup,
+        ),
     )
     graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "answer")
@@ -645,6 +796,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pr-score-threshold", type=int, default=7)
     parser.add_argument("--pr-score-max", type=int, default=5)
     parser.add_argument(
+        "--group-docs",
+        action="store_true",
+        help="With --person-docs: list the documents grouped by type, with a matching prompt.",
+    )
+    parser.add_argument(
+        "--person-select",
+        action="store_true",
+        help="With --person-docs: the model picks the documents/PRs that answer a person "
+        "question and code returns their authors; unconfirmed status conditions refuse.",
+    )
+    parser.add_argument(
+        "--only-types",
+        nargs="+",
+        choices=("person", "company", "pr", "url", "content"),
+        help="Run only questions whose inferred answer type is one of these (focused runs).",
+    )
+    parser.add_argument(
         "--pr-qualifier-check",
         action="store_true",
         help="With --pr-score-select and --check-conditions: refuse a PR question when a "
@@ -666,6 +834,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     dataset = load_jsonl(HERB_DIR / f"{args.split}.jsonl")
+    if args.only_types:
+        dataset = [
+            row for row in dataset if infer_answer_type(row["question"]) in args.only_types
+        ]
     if args.limit is not None:
         dataset = dataset[: args.limit]
     graph = build_graph(
@@ -683,6 +855,8 @@ def main() -> None:
             pr_score_threshold=args.pr_score_threshold,
             pr_score_max=args.pr_score_max,
             pr_qualifier_check=args.pr_qualifier_check,
+            group_docs=args.group_docs,
+            person_select=args.person_select,
         ),
     )
     inference(

@@ -155,24 +155,44 @@ def pr_matches(artifact: Artifact, pr_filter: dict[str, str]) -> bool:
     return True
 
 
-def document_table(documents: list[Artifact]) -> tuple[str, list[str]]:
+def document_table(documents: list[Artifact], grouped: bool = False) -> tuple[str, list[str]]:
     """List every document of a product with its type and author, for role lookups."""
-    lines = ["[Documents of this product: Evidence ID | type | author | date]"]
+    rows = []
     for document in documents:
         fields = dict(
             re.findall(r"^(Type|Date|Author): (.*)$", document["text"], flags=re.MULTILINE)
         )
-        lines.append(
-            f"- {document['evidence_id']} | {fields.get('Type', '')} | "
-            f"{fields.get('Author', '')} | {fields.get('Date', '')}"
+        rows.append(
+            (
+                fields.get("Type", ""),
+                document["evidence_id"],
+                fields.get("Author", ""),
+                fields.get("Date", ""),
+            )
         )
-    return "\n".join(lines), [document["evidence_id"] for document in documents]
+    document_ids = [document["evidence_id"] for document in documents]
+    if grouped:
+        lines = ["[Documents of this product, grouped by type: Evidence ID | author | date]"]
+        for document_type in sorted({row[0] for row in rows}):
+            lines.append(f"## {document_type}")
+            lines.extend(
+                f"- {evidence_id} | {author} | {date}"
+                for type_, evidence_id, author, date in rows
+                if type_ == document_type
+            )
+        return "\n".join(lines), document_ids
+    lines = ["[Documents of this product: Evidence ID | type | author | date]"]
+    lines.extend(
+        f"- {evidence_id} | {type_} | {author} | {date}" for type_, evidence_id, author, date in rows
+    )
+    return "\n".join(lines), document_ids
 
 
 def create_typed_retriever(
     data_dir: Path = PREPROCESSED_DIR,
     route_pr: bool = False,
     person_docs: bool = False,
+    group_docs: bool = False,
 ) -> TypedRetriever:
     """Retrieve per answer type: PR questions search PR records only; person questions
     also get the product's document table and PR records."""
@@ -194,7 +214,7 @@ def create_typed_retriever(
                 build_bm25_index(artifacts),
                 build_bm25_index(prs),
                 prs,
-                document_table([a for a in artifacts if a["source"] == "documents"]),
+                document_table([a for a in artifacts if a["source"] == "documents"], group_docs),
             )
         index, pr_index, prs, table = cache[product]
 
@@ -221,6 +241,27 @@ def create_typed_retriever(
         return retrieve_bm25(index, question)
 
     return retrieve_typed
+
+
+def create_author_lookup(
+    data_dir: Path = PREPROCESSED_DIR,
+) -> Callable[[str, str], str | None]:
+    """Return the author's employee ID of a record (document, PR, Slack message), if any."""
+    cache: dict[str, dict[str, str]] = {}
+
+    def author_of(product: str, evidence_id: str) -> str | None:
+        if product not in cache:
+            authors: dict[str, str] = {}
+            for artifact in load_preprocessed_artifacts(product, data_dir=data_dir):
+                match = re.search(
+                    r"^Author: (eid_[0-9a-f]+)", artifact["text"], flags=re.MULTILINE
+                )
+                if match:
+                    authors[artifact["evidence_id"]] = match.group(1)
+            cache[product] = authors
+        return cache[product].get(evidence_id)
+
+    return author_of
 
 
 def create_expander(
