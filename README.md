@@ -141,6 +141,15 @@ exp12에서 "이유(reason) 같은 한정어를 근거로 확인하지 못하면
 - Public: **56.39 / 36.13 / 24.67, 4위**(exp20 대비 Answer F1 +3.2, Evidence F1 +1.4, Judge -1.1). PR 행만 바뀐 제출이라 이 차이는 PR 문항에서 왔습니다. validation에서 본 방향(검사를 켜면 좋아짐)과 일치합니다.
 - 주의: 이 선택은 Public 절반의 PR 문항(약 17개)으로 확인한 이진 선택입니다. Judge는 content 답변이 바뀌지 않았는데 약간 내려갔고, 이유는 확인하지 못했습니다.
 
+### 5.6 PR 후보 채점의 잡음 줄이기
+
+PR 문항은 정답 PR을 대부분 찾지만 오답이 많았습니다(validation에서 맞은 값 19, 틀린 값 26). 같은 제목의 PR이 여러 개 있고, 승인 상태와 리뷰 구조까지 같은데 일부만 정답인 경우가 있어서(예: SearchFlow의 PR #18은 정답이고 #27은 아님) 텍스트 내용만으로 가르기 어렵다고 판단했습니다. 대신 채점 호출 하나하나의 잡음을 줄이는 쪽을 택했습니다.
+
+- 가설: PR 후보 채점을 여러 번 하고 평균 점수로 고르면, 한 번의 채점이 가진 우연한 변동이 줄어 오답이 줄어든다.
+- 같은 설정으로 단일 채점을 3번 돌렸을 때 PR 값 F1이 50.0, 59.7, 51.4로 크게 흔들렸습니다. 이 점수들을 저장해 3번의 평균 점수로 고르면 56.2였습니다(오프라인 계산).
+- 구현(`--pr-score-runs 3`): 후보의 순서를 매번 섞어 3번 채점하고 평균 점수로 고릅니다(순서 편향도 같이 줄임). validation에서 2번 돌리면 58.0, 53.7(평균 55.9)이었고 단일 채점의 평균은 53.7이었습니다. 오답은 평균 25개에서 23개로 줄었습니다.
+- 분석: 폭은 약 +2점으로 작고 단일 채점의 변동 범위 안에 있습니다. 비용이 낮고 방향이 오프라인 계산과 일관되어 채택했지만, 효과가 확실하다고 말할 수는 없습니다.
+
 ## 6. 이후 실험
 
 **exp18. 회사 이름 문항에도 근거 제출**
@@ -203,7 +212,7 @@ python src/check_submission.py data/herb/results/challenge_<name>.jsonl
 --route-pr --person-docs --group-docs --person-select --person-expand-docs --person-topic-kind
 --pr-status-filter --pr-search-evidence --pr-score-select --pr-score-threshold 8 --pr-score-max 5
 --refuse-company --group-select --group-threshold 6 --group-context --company-evidence --url-select
---pr-qualifier-check
+--pr-qualifier-check --pr-score-runs 3
 ```
 
 ## 12. AI 도구 사용

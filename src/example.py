@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import random
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -39,6 +40,7 @@ OUTPUT_PATHS = {
 DATASET_PATHS = {"challenge": HERB_DIR / "challenge_template.jsonl"}
 UNANSWERABLE_VALUE = "unanswerable"
 
+CONTEXT_SEPARATOR = "\n\n---\n\n"
 URL_PATTERN = re.compile(r"https?://[^\s)\]}>\"']+")
 EMPLOYEE_PATTERN = re.compile(r"\beid_[0-9a-f]+\b", re.IGNORECASE)
 
@@ -200,6 +202,7 @@ class ExperimentOptions:
     pr_score_select: bool = False
     pr_score_threshold: int = 7
     pr_score_max: int = 5
+    pr_score_runs: int = 1
     pr_qualifier_check: bool = False
     group_docs: bool = False
     person_select: bool = False
@@ -503,21 +506,32 @@ def pr_scored_answer(
             "evidence_ids": [],
             "raw_response": {"scores": {}, "check": check, "qualifier_unmet": True},
         }
-    response: PRScores = score_client.invoke(
-        [
-            {"role": "system", "content": prompt},
-            {
-                "role": "user",
-                "content": (
-                    f"Question: {state['question']}\n\nCandidate PRs:\n{state['context']}"
-                ),
-            },
-        ]
-    )
     urls = candidate_urls(state["context"])
     if reject_url is not None:
         urls = {e: u for e, u in urls.items() if not reject_url(u)}
-    scores = {item.evidence_id: item.score for item in response.scores if item.evidence_id in urls}
+    blocks = state["context"].split(CONTEXT_SEPARATOR)
+    totals: dict[str, float] = {}
+    runs = max(1, options.pr_score_runs)
+    for run in range(runs):
+        # Several independent scorings with the candidates in a different order each time;
+        # the mean score smooths out the run-to-run noise of a single call.
+        order = blocks[:] if run == 0 else random.Random(run).sample(blocks, len(blocks))
+        response: PRScores = score_client.invoke(
+            [
+                {"role": "system", "content": prompt},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Question: {state['question']}\n\nCandidate PRs:\n"
+                        + CONTEXT_SEPARATOR.join(order)
+                    ),
+                },
+            ]
+        )
+        for item in response.scores:
+            if item.evidence_id in urls:
+                totals[item.evidence_id] = totals.get(item.evidence_id, 0) + item.score
+    scores = {e: total / runs for e, total in totals.items()}
     ranked = sorted(scores, key=lambda evidence_id: -scores[evidence_id])
     threshold = options.pr_score_threshold if threshold is None else threshold
     maximum = options.pr_score_max if maximum is None else maximum
@@ -1134,6 +1148,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pr-score-threshold", type=int, default=7)
     parser.add_argument("--pr-score-max", type=int, default=5)
     parser.add_argument(
+        "--pr-score-runs",
+        type=int,
+        default=1,
+        help="Score the PR candidates this many times (order shuffled) and use the mean score.",
+    )
+    parser.add_argument(
         "--group-docs",
         action="store_true",
         help="With --person-docs: list the documents grouped by type, with a matching prompt.",
@@ -1248,6 +1268,7 @@ def main() -> None:
             pr_score_select=args.pr_score_select,
             pr_score_threshold=args.pr_score_threshold,
             pr_score_max=args.pr_score_max,
+            pr_score_runs=args.pr_score_runs,
             pr_qualifier_check=args.pr_qualifier_check,
             group_docs=args.group_docs,
             person_select=args.person_select,
