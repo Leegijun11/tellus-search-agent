@@ -210,7 +210,15 @@ class ExperimentOptions:
     group_threshold: int = 6
     company_evidence: bool = False
     group_context: bool = False
+    person_groups: bool = False
 
+
+PERSON_GROUPS_SUFFIX = """
+The records are now whole Slack conversations (each message has an Author) and other records. Pick
+the records in which a person does what the question asks about, for example shares a demo or works
+on the named release or topic; the authors of the picked records are the answer. If no record shows
+anyone doing it, pick nothing.
+"""
 
 GROUP_SCORE_PROMPT = """You are given a question about a company's product and candidate conversation
 groups (a Slack channel-day, a meeting transcript, a document, a PR or a URL record). Score every
@@ -524,12 +532,15 @@ def person_selected_answer(
     expander: Expander | None,
     options: ExperimentOptions,
     doc_lookup: Any = None,
+    prompt_suffix: str = "",
 ) -> GraphState:
     """Answer a person question: the model picks the records, code reads their authors.
 
     A status condition (a property of issues or bugs) that the records cannot confirm means the
     question has no answer; roles and time frames are not verified."""
-    prompt = PERSON_SELECT_PROMPT_TOPIC if options.person_topic_kind else PERSON_SELECT_PROMPT
+    prompt = (
+        PERSON_SELECT_PROMPT_TOPIC if options.person_topic_kind else PERSON_SELECT_PROMPT
+    ) + prompt_suffix
     response: PersonPick = pick_client.invoke(
         [
             {"role": "system", "content": prompt},
@@ -814,7 +825,11 @@ def build_graph(
     )
     group_client = create_structured_client(model, GroupScores) if options.group_select else None
     candidates_of = create_group_candidates(data_dir=DATA_DIR) if options.group_select else None
-    record_text = create_record_text(data_dir=DATA_DIR) if options.group_context else None
+    record_text = (
+        create_record_text(data_dir=DATA_DIR)
+        if options.group_context or options.person_groups
+        else None
+    )
     expander = create_expander(data_dir=DATA_DIR)
     structured_client = create_structured_client(
         model,
@@ -846,6 +861,26 @@ def build_graph(
             author_lookup,
             doc_lookup,
         )
+        if (
+            options.group_select
+            and options.person_groups
+            and state["answer_type"] == "person"
+            and not result["predicted_answerable"]
+            and not result["raw_response"].get("status_unmet")
+        ):
+            # No record was picked from the top results: read the selected conversations instead.
+            scoring = score_groups(state, group_client, candidates_of)
+            group_state = group_context_state(state, scoring, record_text, options)
+            if group_state is not state:
+                again = person_selected_answer(
+                    group_state, person_client, author_lookup, expander, options, doc_lookup,
+                    PERSON_GROUPS_SUFFIX,
+                )
+                if again["predicted_answerable"]:
+                    result = {
+                        **again,
+                        "raw_response": {**again["raw_response"], "from_groups": True},
+                    }
         if options.group_select and (
             result["predicted_answerable"]
             or (options.company_evidence and state["answer_type"] == "company")
@@ -1065,6 +1100,12 @@ def parse_args() -> argparse.Namespace:
         "selected groups instead of the top-10 records.",
     )
     parser.add_argument(
+        "--person-groups",
+        action="store_true",
+        help="With --group-select --person-select, a person question that found no record is "
+        "retried on the full text of the selected conversation groups.",
+    )
+    parser.add_argument(
         "--company-evidence",
         action="store_true",
         help="With --group-select, also attach scored evidence to refused company questions.",
@@ -1110,6 +1151,7 @@ def main() -> None:
             group_threshold=args.group_threshold,
             company_evidence=args.company_evidence,
             group_context=args.group_context,
+            person_groups=args.person_groups,
         ),
     )
     inference(
