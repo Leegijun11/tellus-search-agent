@@ -3,7 +3,7 @@
 Tellus "AI Research Engineer – Agents & Workflows" 과제(HERB 기반 기업 딥서치)의 제출 보고서입니다.
 Slack, GitHub PR, 문서, 회의록, URL이 섞인 코퍼스에서 질문에 답하고, 그 답의 근거 레코드 ID를 함께 제출하는 에이전트를 만들었습니다.
 
-> 이 문서는 진행 중에 계속 갱신합니다. exp18의 Public 결과와 남은 개선은 6절 이후에 이어서 적습니다.
+> 이 문서는 진행 중에 계속 갱신합니다. 같은 설정에서 PR 행만 다시 뽑아도 Public Answer F1이 약 3점 움직이므로(5.6절), exp20 이후의 작은 차이는 잡음일 수 있습니다.
 
 ## 1. 요약
 
@@ -15,7 +15,8 @@ Slack, GitHub PR, 문서, 회의록, URL이 섞인 코퍼스에서 질문에 답
 | exp17 | + 대화 묶음 선별, content 문항 전문 읽기 | 47.74 (Public) | 24.52 (Public) | 28.33 (Public) | validation 51.2 / 24.4 / 33.9 |
 | exp18 | + 회사 문항에도 근거 제출 | 47.74 (Public) | 24.52 (Public) | 28.33 (Public) | validation 51.2 / 35.4 / 31.6 |
 | exp20 | + URL 문항 후보 채점, 데모 공유자 다단계 | 53.16 (Public) | 34.77 (Public) | 25.80 (Public) | validation 58.4 / 36.8 / 34.7 |
-| **exp22** | + PR 한정어 검사 | **56.39 (Public)** | **36.13 (Public)** | **24.67 (Public)** | PR 문항만 검증(5.5절) |
+| exp22 | + PR 한정어 검사 | 56.39 (Public) | 36.13 (Public) | 24.67 (Public) | PR 문항만 검증(5.5절) |
+| exp27 | + PR 후보 채점 3회 평균 | 53.42 (Public) | (미확인) | (미확인) | PR 행만 exp22와 다름(5.6절) |
 
 - 가장 큰 개선은 두 가지였습니다. 먼저 근거의 단위를 "메시지 하나"에서 "같은 채널·같은 날의 대화 묶음"으로 바꿨고(Evidence F1), 다음으로 질문 유형(PR, 사람)마다 검색과 답 고르는 방식을 따로 만들었습니다(Answer F1).
 - validation 점수는 Public을 약 ±4점 안에서 예측했습니다. 단, Judge는 Public이 5점쯤 낮았습니다.
