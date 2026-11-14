@@ -14,7 +14,8 @@ Slack, GitHub PR, 문서, 회의록, URL이 섞인 코퍼스에서 질문에 답
 | exp15 | + 회사 이름 문항 거절 등 | 약 44 (Public) | 약 11 (Public) | 약 20 (Public) | validation 50.7 / 13.7 / 18.7 |
 | exp17 | + 대화 묶음 선별, content 문항 전문 읽기 | 47.74 (Public) | 24.52 (Public) | 28.33 (Public) | validation 51.2 / 24.4 / 33.9 |
 | exp18 | + 회사 문항에도 근거 제출 | 47.74 (Public) | 24.52 (Public) | 28.33 (Public) | validation 51.2 / 35.4 / 31.6 |
-| **exp20** | + URL 문항 후보 채점, 데모 공유자 다단계 | **53.16 (Public)** | **34.77 (Public)** | **25.80 (Public)** | validation 58.4 / 36.8 / 34.7 |
+| exp20 | + URL 문항 후보 채점, 데모 공유자 다단계 | 53.16 (Public) | 34.77 (Public) | 25.80 (Public) | validation 58.4 / 36.8 / 34.7 |
+| **exp22** | + PR 한정어 검사 | **56.39 (Public)** | **36.13 (Public)** | **24.67 (Public)** | PR 문항만 검증(5.5절) |
 
 - 가장 큰 개선은 두 가지였습니다. 먼저 근거의 단위를 "메시지 하나"에서 "같은 채널·같은 날의 대화 묶음"으로 바꿨고(Evidence F1), 다음으로 질문 유형(PR, 사람)마다 검색과 답 고르는 방식을 따로 만들었습니다(Answer F1).
 - validation 점수는 Public을 약 ±4점 안에서 예측했습니다. 단, Judge는 Public이 5점쯤 낮았습니다.
@@ -131,6 +132,15 @@ validation에서 url 문항 정답 값 7개를 하나도 못 맞혔고, 사람 �
 - Public: **53.16 / 34.77 / 25.80, 5위**(exp18 대비 Answer F1 +5.4, Evidence F1 +10.3). exp18과 달라진 행은 10개뿐이고(url 문항 3개, 데모 공유자 사람 문항 7개) content 답변은 바뀌지 않았는데도 Judge는 28.33에서 25.80으로 내려갔습니다. 이유는 확인하지 못했습니다.
 - 정직하게 밝힐 점: 처음에는 "SearchForce의 경쟁 제품 데모"(정답은 "답 없음")를 이전 버전 데모로 대체해 답했습니다. 프롬프트에 "경쟁사 링크는 외부 도메인이고 `sf-internal.slack.com`은 자사 것"이라는 규칙을 넣고, 경쟁사 질문에서는 코드가 사내 링크를 제외하도록 했습니다. 이 규칙은 그 한 문항을 보고 만들었고(10절), 모든 제품의 데이터 구조와는 일관됩니다.
 
+### 5.5 PR 한정어 검사 다시 보기
+
+exp12에서 "이유(reason) 같은 한정어를 근거로 확인하지 못하면 PR 질문을 거절"하는 검사를 만들었지만, 총점이 사람 문항의 잡음에 가려서 판단하지 못하고 선택 옵션으로만 남겨 두었습니다. 이번에는 PR 문항(15개)에서만, 같은 설정으로 검사를 켠 것과 끈 것을 각각 2회 돌렸습니다.
+
+- 결과(PR 값 F1): 검사 끔 45.6, 48.6 / 검사 켬 50.0, 51.4. 답이 없는 PR 형식 문항을 잘못 답한 수는 2, 2 → 1, 1. 검사를 켠 한 번에서 답이 있는 문항 1개를 잘못 거절했습니다.
+- challenge에서는 PR 문항 34개 중 11개를 추가로 거절했습니다(답변 30 → 19). 대부분 "이유 때문에 되돌려진" 형식입니다. validation에서 이 형식은 5개 중 2개만 답이 있어서, 옳은지 확인하려면 Public이 필요했습니다.
+- Public: **56.39 / 36.13 / 24.67, 4위**(exp20 대비 Answer F1 +3.2, Evidence F1 +1.4, Judge -1.1). PR 행만 바뀐 제출이라 이 차이는 PR 문항에서 왔습니다. validation에서 본 방향(검사를 켜면 좋아짐)과 일치합니다.
+- 주의: 이 선택은 Public 절반의 PR 문항(약 17개)으로 확인한 이진 선택입니다. Judge는 content 답변이 바뀌지 않았는데 약간 내려갔고, 이유는 확인하지 못했습니다.
+
 ## 6. 이후 실험
 
 **exp18. 회사 이름 문항에도 근거 제출**
@@ -184,13 +194,14 @@ python src/example.py --split challenge <flags> --output data/herb/results/chall
 python src/check_submission.py data/herb/results/challenge_<name>.jsonl
 ```
 
-현재 제출 스택(exp20)의 플래그:
+현재 제출 스택(exp22)의 플래그:
 
 ```
 --check-conditions --condition-rule target --expand-evidence --clear-evidence-on-refusal
 --route-pr --person-docs --group-docs --person-select --person-expand-docs --person-topic-kind
 --pr-status-filter --pr-search-evidence --pr-score-select --pr-score-threshold 8 --pr-score-max 5
 --refuse-company --group-select --group-threshold 6 --group-context --company-evidence --url-select
+--pr-qualifier-check
 ```
 
 ## 12. AI 도구 사용
