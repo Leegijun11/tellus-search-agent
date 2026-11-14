@@ -213,6 +213,7 @@ class ExperimentOptions:
     group_context: bool = False
     person_groups: bool = False
     url_select: bool = False
+    content_exhaustive: bool = False
     url_threshold: int = 7
     url_max: int = 6
 
@@ -264,6 +265,13 @@ it matches the topic of the question: 10 means clearly about the topic, 0 means 
 Judge topical relevance only. The topic may be described in different words than the PR title, so
 read the title and the summary. Return one score for every candidate, using its Evidence ID exactly
 as given.
+"""
+
+CONTENT_EXHAUSTIVE_PROMPT = """
+The answer to a content question is graded against a reference that lists every relevant item (for
+example every feature, issue, strength or suggested change). Cover every relevant item that the
+evidence supports, grouped by the product, customer or topic the question names, instead of
+summarizing. Do not add items the evidence does not support.
 """
 
 URL_SCORE_PROMPT = """You are given a question that asks for URLs (for example demo links) or for the people who
@@ -714,6 +722,8 @@ def answer_state(
     if scored and not options.pr_qualifier_check:
         return pr_scored_answer(state, pr_score_client, expander, options)
     system_prompt = CHECKED_SYSTEM_PROMPT if options.check_conditions else SYSTEM_PROMPT
+    if options.content_exhaustive and state["answer_type"] == "content":
+        system_prompt += CONTENT_EXHAUSTIVE_PROMPT
     if options.route_pr and state["answer_type"] == "pr":
         system_prompt += PR_PROMPT
     if options.person_docs and state["answer_type"] == "person":
@@ -1198,6 +1208,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--url-threshold", type=int, default=7)
     parser.add_argument("--url-max", type=int, default=6)
     parser.add_argument(
+        "--content-exhaustive",
+        action="store_true",
+        help="Content questions: ask for every relevant item the evidence supports.",
+    )
+    parser.add_argument(
         "--company-evidence",
         action="store_true",
         help="With --group-select, also attach scored evidence to refused company questions.",
@@ -1245,6 +1260,7 @@ def main() -> None:
             group_context=args.group_context,
             person_groups=args.person_groups,
             url_select=args.url_select,
+            content_exhaustive=args.content_exhaustive,
             url_threshold=args.url_threshold,
             url_max=args.url_max,
         ),
