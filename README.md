@@ -13,7 +13,8 @@ Slack, GitHub PR, 문서, 회의록, URL이 섞인 코퍼스에서 질문에 답
 | exp13 | 유형별 파이프라인 | 43.17 (Public) | 16.46 (Public) | 20.33 (Public) | validation 47.7 / 16.0 / 19.7 |
 | exp15 | + 회사 이름 문항 거절 등 | 약 44 (Public) | 약 11 (Public) | 약 20 (Public) | validation 50.7 / 13.7 / 18.7 |
 | exp17 | + 대화 묶음 선별, content 문항 전문 읽기 | 47.74 (Public) | 24.52 (Public) | 28.33 (Public) | validation 51.2 / 24.4 / 33.9 |
-| **exp18** | + 회사 문항에도 근거 제출 | 47.74 (Public) | 24.52 (Public) | 28.33 (Public) | validation 51.2 / 35.4 / 31.6 |
+| exp18 | + 회사 문항에도 근거 제출 | 47.74 (Public) | 24.52 (Public) | 28.33 (Public) | validation 51.2 / 35.4 / 31.6 |
+| **exp20** | + URL 문항 후보 채점, 데모 공유자 다단계 | **53.16 (Public)** | **34.77 (Public)** | **25.80 (Public)** | validation 58.4 / 36.8 / 34.7 |
 
 - 가장 큰 개선은 두 가지였습니다. 먼저 근거의 단위를 "메시지 하나"에서 "같은 채널·같은 날의 대화 묶음"으로 바꿨고(Evidence F1), 다음으로 질문 유형(PR, 사람)마다 검색과 답 고르는 방식을 따로 만들었습니다(Answer F1).
 - validation 점수는 Public을 약 ±4점 안에서 예측했습니다. 단, Judge는 Public이 5점쯤 낮았습니다.
@@ -117,6 +118,19 @@ exp15까지 Public의 Evidence F1은 11, 상위권은 68~72였습니다. 이 차
 - 결과: content 문항 42개를 따로 돌려 exp16에 합쳤습니다. 전체 51.19 / 24.4 / **33.88**, 같은 content 문항의 Judge 19.3 → 32.7(채점 가능한 17개 기준이라 대략적인 신호).
 - Public: **47.74 / 24.52 / 28.33, 5위.** Evidence는 validation 예측(24.4)과 거의 같았습니다.
 
+### 5.4 다단계 탐색: URL과 "데모를 공유한 사람"
+
+validation에서 url 문항 정답 값 7개를 하나도 못 맞혔고, 사람 문항 중 "데모를 공유한 팀원"도 0/3이었습니다. challenge에는 url 문항이 7개, 이 사람 문항이 8개입니다.
+
+**조사.** 제품마다 URL 레코드가 20~30개뿐이고, 데모 링크는 세 종류입니다: 제품 자신의 데모, 경쟁사 데모(`https://경쟁사.com/demo`), 이전 버전 데모(`sf-internal.slack.com/archives/<이전 제품 이름>/demo_N`, 예: ForecastForce의 이전 버전은 castProX). 그리고 "데모를 공유한 사람"의 정답은 **그 데모 URL을 올린 Slack 메시지의 작성자**와 정확히 일치했습니다(SearchFlow 경쟁 제품 3/3, SearchForce 이전 버전 2/2).
+
+**exp20.**
+- URL 문항: 제품의 URL 레코드 전체를 후보로 보여 주고 모델이 0~10점을 매깁니다(7점 이상, 최대 6개). 검색(BM25)으로는 이 레코드들이 상위에 오지 않는 것이 문제였습니다.
+- "데모를 공유한 사람" 문항: ① 같은 방식으로 데모 URL을 고르고 ② 코드가 그 URL을 포함한 Slack 메시지를 찾아 ③ 메시지의 작성자를 답으로 냅니다. 앞 단계의 결과가 다음 단계의 입력이 되는 다단계입니다.
+- 결과(validation): url 문항 3개(정답 2개와 "답 없음" 1개) 모두 정답, 사람 문항 중 데모 공유자 2개 모두 정답(5/5). 사람 문항 Answer F1 58.9 → 67.3, 전체 **Answer F1 51.2 → 58.4**, Evidence F1 35.4 → 36.8.
+- Public: **53.16 / 34.77 / 25.80, 5위**(exp18 대비 Answer F1 +5.4, Evidence F1 +10.3). exp18과 달라진 행은 10개뿐이고(url 문항 3개, 데모 공유자 사람 문항 7개) content 답변은 바뀌지 않았는데도 Judge는 28.33에서 25.80으로 내려갔습니다. 이유는 확인하지 못했습니다.
+- 정직하게 밝힐 점: 처음에는 "SearchForce의 경쟁 제품 데모"(정답은 "답 없음")를 이전 버전 데모로 대체해 답했습니다. 프롬프트에 "경쟁사 링크는 외부 도메인이고 `sf-internal.slack.com`은 자사 것"이라는 규칙을 넣고, 경쟁사 질문에서는 코드가 사내 링크를 제외하도록 했습니다. 이 규칙은 그 한 문항을 보고 만들었고(10절), 모든 제품의 데이터 구조와는 일관됩니다.
+
 ## 6. 이후 실험
 
 **exp18. 회사 이름 문항에도 근거 제출**
@@ -150,7 +164,7 @@ exp15까지 Public의 Evidence F1은 11, 상위권은 68~72였습니다. 이 차
 
 ## 10. 한계와 정직하게 밝힐 점
 
-- 일부 규칙은 validation에서 알아낸 뒤 반영했습니다. 즉 validation 점수는 그만큼 낙관적입니다: 이전 릴리스 문서 규칙, PR 필터 프롬프트의 "need to be closed = 아직 열림" 문구, PR 임계값 8(같은 15개 PR 문항에서 골랐음), 대화 묶음 점수 기준 6.
+- 일부 규칙은 validation에서 알아낸 뒤 반영했습니다. 즉 validation 점수는 그만큼 낙관적입니다: 이전 릴리스 문서 규칙, PR 필터 프롬프트의 "need to be closed = 아직 열림" 문구, PR 임계값 8(같은 15개 PR 문항에서 골랐음), 대화 묶음 점수 기준 6, URL 프롬프트의 경쟁사·이전 버전 규칙(validation url 문항 3개로 확인, 5.4절).
 - validation은 개발용이고, Public/private의 유형 비율은 다릅니다. Public 점수에 맞춰 반복 제출로 튜닝하지 않았습니다.
 - 같은 설정을 다시 돌려도 Answer F1이 2~3점 움직입니다. 단일 실행에서 1~2점 차이는 개선이라고 말하지 않았습니다.
 - Judge는 서버와 척도가 다를 수 있고, 거절 문항이 많은 설정에서 낮아지는 경향이 있습니다.
@@ -170,13 +184,13 @@ python src/example.py --split challenge <flags> --output data/herb/results/chall
 python src/check_submission.py data/herb/results/challenge_<name>.jsonl
 ```
 
-현재 제출 스택(exp17)의 플래그:
+현재 제출 스택(exp20)의 플래그:
 
 ```
 --check-conditions --condition-rule target --expand-evidence --clear-evidence-on-refusal
 --route-pr --person-docs --group-docs --person-select --person-expand-docs --person-topic-kind
 --pr-status-filter --pr-search-evidence --pr-score-select --pr-score-threshold 8 --pr-score-max 5
---refuse-company --group-select --group-threshold 6 --group-context
+--refuse-company --group-select --group-threshold 6 --group-context --company-evidence --url-select
 ```
 
 ## 12. AI 도구 사용

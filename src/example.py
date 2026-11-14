@@ -21,6 +21,7 @@ from retrieve import (
     create_document_lookup,
     create_group_candidates,
     create_record_text,
+    create_url_tools,
     create_retriever,
     create_typed_retriever,
 )
@@ -211,6 +212,9 @@ class ExperimentOptions:
     company_evidence: bool = False
     group_context: bool = False
     person_groups: bool = False
+    url_select: bool = False
+    url_threshold: int = 7
+    url_max: int = 6
 
 
 PERSON_GROUPS_SUFFIX = """
@@ -261,6 +265,18 @@ Judge topical relevance only. The topic may be described in different words than
 read the title and the summary. Return one score for every candidate, using its Evidence ID exactly
 as given.
 """
+
+URL_SCORE_PROMPT = """You are given a question that asks for URLs (for example demo links) or for the people who
+shared them, and all of the
+product's URL records as candidates. Score every candidate from 0 to 10 for whether it is one of the
+URLs the question asks for: 10 means clearly one of them, 0 means not. Read each record's URL and
+description. The question may be about the product itself, about its competitors' products, or
+about its previous version. A competitor's product is on the competitor's own website; the previous
+version of the product is listed under a different internal product name than the product itself in
+the internal archive links. Links under sf-internal.slack.com belong to the company itself (the
+product or its previous versions), never to a competitor. Never substitute one kind for another: if the question asks for one kind
+and no candidate is of that kind, give every candidate a low score. Return one score for every
+candidate, using its Evidence ID exactly as given."""
 
 PERSON_PROMPT = """
 A table of the product's documents (type and author) is included before the records. A document is
@@ -462,6 +478,10 @@ def pr_scored_answer(
     options: ExperimentOptions,
     qualifier_unmet: bool = False,
     check: dict[str, Any] | None = None,
+    prompt: str = PR_SCORE_PROMPT,
+    threshold: int | None = None,
+    maximum: int | None = None,
+    reject_url: Any = None,
 ) -> GraphState:
     """Answer a PR question by scoring every candidate and keeping those above a threshold.
 
@@ -477,7 +497,7 @@ def pr_scored_answer(
         }
     response: PRScores = score_client.invoke(
         [
-            {"role": "system", "content": PR_SCORE_PROMPT},
+            {"role": "system", "content": prompt},
             {
                 "role": "user",
                 "content": (
@@ -487,11 +507,13 @@ def pr_scored_answer(
         ]
     )
     urls = candidate_urls(state["context"])
+    if reject_url is not None:
+        urls = {e: u for e, u in urls.items() if not reject_url(u)}
     scores = {item.evidence_id: item.score for item in response.scores if item.evidence_id in urls}
     ranked = sorted(scores, key=lambda evidence_id: -scores[evidence_id])
-    selected = [e for e in ranked if scores[e] >= options.pr_score_threshold][
-        : options.pr_score_max
-    ]
+    threshold = options.pr_score_threshold if threshold is None else threshold
+    maximum = options.pr_score_max if maximum is None else maximum
+    selected = [e for e in ranked if scores[e] >= threshold][:maximum]
     answerable = bool(selected)
 
     evidence_ids: list[str] = []
@@ -507,6 +529,46 @@ def pr_scored_answer(
         "predicted_answer": "",
         "evidence_ids": evidence_ids,
         "raw_response": {"scores": scores, "check": check, "qualifier_unmet": False},
+    }
+
+
+def url_reject(question: str) -> Any:
+    """A competitor's links are on the competitor's own site, never the company's archive."""
+    if "competitor" in question.lower():
+        return lambda url: "sf-internal.slack.com" in url
+    return None
+
+
+def demo_sharers_answer(
+    state: GraphState,
+    score_client: Any,
+    options: ExperimentOptions,
+    url_tools: Any,
+) -> GraphState:
+    """Who shared the demos: pick the demo URL records, find the Slack messages that contain
+    those URLs, and answer with the messages' authors."""
+    url_context, sharers = url_tools
+    context, record_ids = url_context(state["product"])
+    scored = pr_scored_answer(
+        {**state, "context": context, "retrieved_ids": record_ids},
+        score_client,
+        None,
+        options,
+        prompt=URL_SCORE_PROMPT,
+        threshold=options.url_threshold,
+        maximum=options.url_max,
+        reject_url=url_reject(state["question"]),
+    )
+    if not scored["predicted_answerable"]:
+        return scored
+    messages = [m for url in scored["predicted_values"] for m in sharers(state["product"], url)]
+    authors = list(dict.fromkeys(author for _, author in messages))[: options.person_max]
+    if not authors:
+        return {**scored, "predicted_answerable": False, "predicted_values": [UNANSWERABLE_VALUE], "evidence_ids": []}
+    return {
+        **scored,
+        "predicted_values": authors,
+        "evidence_ids": list(dict.fromkeys(scored["evidence_ids"] + [m for m, _ in messages])),
     }
 
 
@@ -614,6 +676,7 @@ def answer_state(
     person_client: Any = None,
     author_lookup: Any = None,
     doc_lookup: Any = None,
+    url_tools: Any = None,
 ) -> GraphState:
     if options.refuse_company and state["answer_type"] == "company":
         # Company names appear nowhere in the corpus (only CUST-xxxx numbers), so any value
@@ -625,9 +688,27 @@ def answer_state(
             "evidence_ids": [],
             "raw_response": {"refused": "company names are not in the corpus"},
         }
+    if (
+        options.url_select
+        and state["answer_type"] == "person"
+        and "demo" in state["question"].lower()
+    ):
+        return demo_sharers_answer(state, pr_score_client, options, url_tools)
     if options.person_select and state["answer_type"] == "person":
         return person_selected_answer(
             state, person_client, author_lookup, expander, options, doc_lookup
+        )
+    if options.url_select and state["answer_type"] == "url":
+        return pr_scored_answer(
+            state,
+            pr_score_client,
+            expander,
+            options,
+            prompt=URL_SCORE_PROMPT,
+            threshold=options.url_threshold,
+            maximum=options.url_max,
+            # A competitor's links are on the competitor's own site, never the company's archive.
+            reject_url=url_reject(state["question"]),
         )
     scored = options.pr_score_select and state["answer_type"] == "pr"
     if scored and not options.pr_qualifier_check:
@@ -775,12 +856,13 @@ def build_graph(
     model: str = DEFAULT_MODEL,
     options: ExperimentOptions = ExperimentOptions(),
 ) -> Any:
-    if options.route_pr or options.person_docs:
+    if options.route_pr or options.person_docs or options.url_select:
         retriever = create_typed_retriever(
             data_dir=DATA_DIR,
             route_pr=options.route_pr,
             person_docs=options.person_docs,
             group_docs=options.group_docs,
+            route_url=options.url_select,
         )
     else:
         base_retriever = create_retriever(
@@ -805,7 +887,7 @@ def build_graph(
     )
     pr_score_client = (
         create_structured_client(model, PRScores)
-        if options.route_pr and options.pr_score_select
+        if (options.route_pr and options.pr_score_select) or options.url_select
         else None
     )
     person_client = (
@@ -825,6 +907,7 @@ def build_graph(
     )
     group_client = create_structured_client(model, GroupScores) if options.group_select else None
     candidates_of = create_group_candidates(data_dir=DATA_DIR) if options.group_select else None
+    url_tools = create_url_tools(data_dir=DATA_DIR) if options.url_select else None
     record_text = (
         create_record_text(data_dir=DATA_DIR)
         if options.group_context or options.person_groups
@@ -860,6 +943,7 @@ def build_graph(
             person_client,
             author_lookup,
             doc_lookup,
+            url_tools,
         )
         if (
             options.group_select
@@ -1106,6 +1190,14 @@ def parse_args() -> argparse.Namespace:
         "retried on the full text of the selected conversation groups.",
     )
     parser.add_argument(
+        "--url-select",
+        action="store_true",
+        help="URL questions: every URL record of the product is a candidate, the model scores "
+        "them 0-10 and code keeps those at or above --url-threshold (up to --url-max).",
+    )
+    parser.add_argument("--url-threshold", type=int, default=7)
+    parser.add_argument("--url-max", type=int, default=6)
+    parser.add_argument(
         "--company-evidence",
         action="store_true",
         help="With --group-select, also attach scored evidence to refused company questions.",
@@ -1152,6 +1244,9 @@ def main() -> None:
             company_evidence=args.company_evidence,
             group_context=args.group_context,
             person_groups=args.person_groups,
+            url_select=args.url_select,
+            url_threshold=args.url_threshold,
+            url_max=args.url_max,
         ),
     )
     inference(

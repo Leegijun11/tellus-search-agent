@@ -193,6 +193,7 @@ def create_typed_retriever(
     route_pr: bool = False,
     person_docs: bool = False,
     group_docs: bool = False,
+    route_url: bool = False,
 ) -> TypedRetriever:
     """Retrieve per answer type: PR questions search PR records only; person questions
     also get the product's document table and PR records."""
@@ -218,6 +219,10 @@ def create_typed_retriever(
             )
         index, pr_index, prs, table = cache[product]
 
+        if route_url and answer_type == "url":
+            # A product has few URL records (about 20-30); show all of them as candidates.
+            urls = [a for a in load_preprocessed_artifacts(product, data_dir=data_dir) if a["source"] == "urls"]
+            return format_retrieved_context([(0.0, a) for a in urls])
         if route_pr and answer_type == "pr":
             if pr_filter:
                 # Filter by status fields first, then rank the survivors by topic.
@@ -380,6 +385,38 @@ def create_group_candidates(
         ]
 
     return candidates_of
+
+
+def create_url_tools(
+    data_dir: Path = PREPROCESSED_DIR,
+) -> tuple[Callable[[str], tuple[str, list[str]]], Callable[[str, str], list[tuple[str, str]]]]:
+    """Return (url_context, sharers): a product's URL records as candidates, and the Slack
+    messages (record ID, author) that contain a given URL."""
+    cache: dict[str, tuple[list[Artifact], list[Artifact]]] = {}
+
+    def load(product: str) -> tuple[list[Artifact], list[Artifact]]:
+        if product not in cache:
+            artifacts = load_preprocessed_artifacts(product, data_dir=data_dir)
+            cache[product] = (
+                [a for a in artifacts if a["source"] == "urls"],
+                [a for a in artifacts if a["source"] == "slack"],
+            )
+        return cache[product]
+
+    def url_context(product: str) -> tuple[str, list[str]]:
+        return format_retrieved_context([(0.0, a) for a in load(product)[0]])
+
+    def sharers(product: str, url: str) -> list[tuple[str, str]]:
+        tail = url.split("/archives/", 1)[-1] if "/archives/" in url else url
+        found = []
+        for message in load(product)[1]:
+            if url in message["text"] or tail in message["text"]:
+                author = re.search(r"^Author: (eid_[0-9a-f]+)", message["text"], flags=re.MULTILINE)
+                if author:
+                    found.append((message["evidence_id"], author.group(1)))
+        return found
+
+    return url_context, sharers
 
 
 def create_record_text(
